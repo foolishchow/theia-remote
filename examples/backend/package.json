@@ -1,0 +1,9 @@
+{
+    "name": "@theia-remote/example-backend",
+    "version": "0.0.1",
+    "private": true,
+    "description": "the demo's authoritative STARTER (deployer): reads examples/backends.json (the one file that explains the demo), unpacks one install copy per machine, starts each machine's launcher edge (its backend is that edge's private child, never TCP-bound) and supervises them; the relay hosts (web, electron, gpui) connect to what this starts",
+    "scripts": {
+        "start": "node src/host.mjs"
+    }
+}

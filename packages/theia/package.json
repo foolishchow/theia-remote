@@ -1,0 +1,61 @@
+{
+  "private": true,
+  "name": "theia-remote-server",
+  "version": "0.0.1",
+  "license": "MIT",
+  "description": "Separated Theia browser IDE",
+  "dependencies": {
+    "@theia/core": "1.78.0",
+    "@theia/vsx-registry": "1.78.0",
+    "@theia/editor": "1.78.0",
+    "@theia/file-search": "1.78.0",
+    "@theia/filesystem": "1.78.0",
+    "@theia/markers": "1.78.0",
+    "@theia/messages": "1.78.0",
+    "@theia/monaco": "1.78.0",
+    "@theia/navigator": "1.78.0",
+    "@theia/notebook": "1.78.0",
+    "@theia/outline-view": "1.78.0",
+    "@theia/output": "1.78.0",
+    "@theia/plugin": "1.78.0",
+    "@theia/plugin-ext": "1.78.0",
+    "@theia/plugin-ext-vscode": "1.78.0",
+    "@theia/preferences": "1.78.0",
+    "@theia/process": "1.78.0",
+    "@theia/request": "1.78.0",
+    "@theia/task": "1.78.0",
+    "@theia/terminal": "1.78.0",
+    "@theia/workspace": "1.78.0",
+    "theia-remote-access": "file:../access"
+  },
+  "devDependencies": {
+    "@theia/cli": "1.78.0"
+  },
+  "scripts": {
+    "build": "npm run build:theia && npm run build:frontend && npm run build:backend && npm --prefix ../launcher run build && node scripts/pack-dist.mjs",
+    "build:theia": "theia generate --mode production && node scripts/normalize-src-gen.mjs && theia copy",
+    "build:frontend": "node esbuild.mjs --mode production --half browser",
+    "build:backend": "node esbuild.mjs --mode production --half node",
+    "rebuild": "theia rebuild:browser --cacheRoot ..",
+    "download:plugins": "node scripts/download-plugins.mjs",
+    "start:backend": "node lib/backend/main.js /tmp/separate-ws",
+    "start": "theia start ../../",
+    "watch": "theia build --watch --mode development"
+  },
+  "theiaPlugins": {
+    "vscode-builtin-extensions": "https://github.com/eclipse-theia/vscode-builtin-extensions/releases/download/1.108.2/vscode-builtin-extensions-1.108.2.tar.gz",
+    "yoshi47.selection-path-copier": "https://open-vsx.org/api/yoshi47/selection-path-copier/1.6.0/file/yoshi47.selection-path-copier-1.6.0.vsix",
+    "mateocerquetella.xcode-12-theme": "https://open-vsx.org/api/mateocerquetella/xcode-12-theme/5.2.0/file/mateocerquetella.xcode-12-theme-5.2.0.vsix",
+    "ardonplay.vscode-jetbrains-icon-theme": "https://open-vsx.org/api/ardonplay/vscode-jetbrains-icon-theme/0.0.4/file/ardonplay.vscode-jetbrains-icon-theme-0.0.4.vsix",
+    "vue.volar": "https://open-vsx.org/api/Vue/volar/3.3.14/file/Vue.volar-3.3.14.vsix",
+    "k--kato.intellij-idea-keybindings": "https://open-vsx.org/api/k--kato/intellij-idea-keybindings/1.7.8/file/k--kato.intellij-idea-keybindings-1.7.8.vsix"
+  },
+  "theia": {
+    "target": "browser",
+    "frontend": {
+      "config": {
+        "warnOnPotentiallyInsecureHostPattern": false
+      }
+    }
+  }
+}

@@ -1,0 +1,283 @@
+<!doctype html>
+<!--
+  session.html — the SERVER LIST window's document (host chrome, not an
+  artifact).
+
+  Owner call 2026-12-17: the server list is its OWN TOP-LEVEL WINDOW (the
+  2026-12-14..16 forms were a column inside the Theia window). This document is
+  that window's whole content:
+
+    * servers = one ROW each (name + address inline, ✎ = edit) — click = switch
+    * zero servers = the EMPTY FACE (onboarding) — an interface, not a failure
+
+  The Theia window hosts no chrome column at all; being a real window also means
+  a normal title bar, so the drag-CSS machinery of the column era
+  (-webkit-app-region, traffic-light clearance) is RETIRED here.
+
+  Why a local file rather than a page served by the shell's HTTP origin: this
+  is the HOST's own UI. The 7777 origin exists to serve the ARTIFACT (B-1) and
+  to relay to the edge — a switcher has no business there. Consequences, all
+  good:
+
+    * file:// origin → zero collision with the artifact's http origin (no shared
+      localStorage / sessionStorage / Cache API; the artifact's webview resource
+      cache is keyed per origin and must not see chrome state);
+    * the artifact-serving path stays pure: no shell routes in front of
+      tryServeStatic / the proxy, so nothing can shadow an artifact URL;
+    * this document NEVER NAVIGATES. Clicks go over IPC and the row highlight
+      is repainted from the state main sends back. That is the whole white-page
+      class of bugs removed at the root (a navigating chrome page paints the
+      default white between documents; an exception mid-request used to leave a
+      blank 500 body on screen);
+    * and the list cannot be mistaken for the Theia page by CDP target
+      selection (the probe looks for the only `http://localhost:` target).
+
+  The machine FORM is NOT here: add / edit / remove live in their OWN window
+  (server-modify.html, opened via session:open-form — owner call 2026-12-16).
+  The form's parent is THIS window (the activity that opens it).
+
+  Styling mirrors the Theia dark theme (#1e1e1e column, #37373d active) so the
+  list window and the IDE read as one product.
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>RemoteCode — servers</title>
+<style>
+    html, body { margin: 0; height: 100%; background: #1e1e1e; }
+    body {
+        box-sizing: border-box; overflow: hidden;
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+        user-select: none; cursor: default;
+    }
+
+    /* --- the ready face: rows + the footer's + ---------------------------- */
+    #list { display: flex; flex-direction: column; height: 100%; }
+    #rows {
+        flex: 1; min-height: 0;
+        overflow-y: auto; padding: 8px;
+        display: flex; flex-direction: column; gap: 2px;
+    }
+    #rows.busy { opacity: .55; }
+    .row {
+        display: flex; align-items: center; gap: 8px;
+        padding: 7px 10px; border-radius: 4px;
+        cursor: pointer;
+    }
+    .row:hover { background: #2a2d2e; }
+    .row.active { background: #37373d; }
+    .meta { flex: 1; min-width: 0; }
+    .name {
+        font-size: 13px; color: #cccccc;
+        white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    }
+    .row.active .name { color: #ffffff; }
+    .addr {
+        font-size: 11px; color: #8b8b8b;
+        white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    }
+    .edit {
+        flex: none; font: inherit; font-size: 12px; line-height: 1;
+        color: #8b8b8b; background: transparent; border: none; padding: 4px;
+        border-radius: 3px; cursor: pointer;
+        opacity: 0; /* revealed on row hover — the quiet affordance */
+    }
+    .row:hover .edit, .edit:focus-visible { opacity: 1; }
+    .edit:hover { color: #cccccc; background: #454545; }
+    /* ANOTHER WINDOW already shows this machine (one machine = one window): the
+       row stays clickable — the click GOES to that window — but it must not look
+       like a second view is available. */
+    .row.elsewhere .name { color: #9aa0a6; }
+    .elsewhere-mark {
+        flex: none; font-size: 11px; line-height: 1; color: #7a7f85;
+        padding: 2px 4px; border-radius: 3px; border: 1px solid #3f3f46;
+    }
+    #footer { flex: none; padding: 8px; }
+    #footer-add {
+        font: inherit; font-size: 12px; color: #cccccc; background: #2d2d2d;
+        border: 1px solid #3f3f46; border-radius: 4px;
+        width: 100%; padding: 6px 12px; cursor: pointer;
+    }
+    #footer-add:hover { background: #37373d; }
+
+    /* --- the switch-error note: floats over the rows' bottom ---------------- */
+    .note {
+        position: fixed; left: 10px; right: 10px; bottom: 52px;
+        font-size: 11px; color: #8b8b8b; padding: 5px 8px;
+        background: rgba(30, 30, 30, .92); border-radius: 4px;
+        white-space: pre-wrap;
+    }
+    .note.err { color: #f48771; }
+
+    /* --- the empty face (zero servers is an INTERFACE, not a failure) --- */
+    .empty-wrap { display: flex; flex-direction: column; gap: 10px; padding: 26px 14px 10px; align-items: flex-start; }
+    .empty-title { font-size: 13px; color: #cccccc; }
+    .btn {
+        font: inherit; font-size: 12px; color: #cccccc; background: #2d2d2d;
+        border: 1px solid #3f3f46; border-radius: 4px; padding: 5px 12px; cursor: pointer;
+    }
+    .btn:hover { background: #37373d; }
+    .btn.primary { background: #0e639c; border-color: #1177bb; color: #ffffff; }
+    .tiny { font-size: 10px; color: #6a6a6a; word-break: break-all; }
+    /* NO display:none here: visibility is driven by the `hidden` attribute
+       (an author display:none would override it — measured: a footer row was
+       once permanently invisible because of this). */
+</style>
+</head>
+<body>
+<!-- the ready face: one row per server + the footer's add -->
+<div id="list" hidden>
+    <div id="rows"></div>
+    <div id="footer">
+        <button id="footer-add">+ Add Server</button>
+    </div>
+</div>
+<!-- the empty face: boot with zero servers (the onboarding phase) OR the
+     last server removed while ready — same interface, same way out -->
+<div id="empty" class="empty-wrap" hidden>
+    <div class="empty-title">No servers yet</div>
+    <button id="empty-add" class="btn primary">Add Server</button>
+    <div id="empty-config" class="tiny"></div>
+</div>
+<div id="note" class="note" hidden></div>
+<script>
+    // The preload exposes exactly one object (contextBridge): read the state,
+    // ask for a switch, ask main to open the machine form window, subscribe to
+    // pushes. State shape: { current: '<name>', targets: [{ name, host, port }] }
+    // — `name` is the server's LABEL (the config's canonical field).
+    const api = window.theiaSession;
+    const rows = document.getElementById('rows');
+    const note = document.getElementById('note');
+
+    let state = { current: '', targets: [], windows: [], configFile: '' };
+    let busy = false;
+
+    function render() {
+        // Two faces of the SAME document (never a navigation): empty = nothing
+        // to switch to, list = the switcher. The form is another WINDOW.
+        const emptyBox = document.getElementById('empty');
+        emptyBox.hidden = state.targets.length !== 0;
+        document.getElementById('list').hidden = state.targets.length === 0;
+        document.getElementById('empty-config').textContent = state.configFile || '';
+        rows.textContent = '';
+        rows.classList.toggle('busy', busy);
+        for (const t of state.targets) {
+            const active = t.name === state.current;
+            // "on screen somewhere else" comes from MAIN (the list does not know
+            // the window registry): with one machine = one window, a row can be
+            // (a) this window's machine, (b) another window's machine, or
+            // (c) nowhere. (b) greys the name and sends a plain click to that
+            // window instead of switching this one.
+            const elsewhere = !active && state.windows.includes(t.name);
+            const row = document.createElement('div');
+            row.className = 'row' + (active ? ' active' : '') + (elsewhere ? ' elsewhere' : '');
+            row.dataset.name = t.name;
+            const meta = document.createElement('div');
+            meta.className = 'meta';
+            const name = document.createElement('div');
+            name.className = 'name';
+            name.textContent = t.name;
+            const addr = document.createElement('div');
+            addr.className = 'addr';
+            addr.textContent = t.host + ':' + t.port;
+            meta.append(name, addr);
+            // the ✎ is back where there is room for it (the 20px strip could
+            // not carry it — owner call 2026-12-17 gave the list its window)
+            const edit = document.createElement('button');
+            edit.className = 'edit';
+            edit.title = 'Edit ' + t.name;
+            edit.textContent = '✎';
+            edit.addEventListener('click', (e) => {
+                e.stopPropagation();
+                void api.openForm('edit', t.name);
+            });
+            if (elsewhere) {
+                const mark = document.createElement('span');
+                mark.className = 'elsewhere-mark';
+                mark.title = 'shown by another window — click to go there';
+                mark.textContent = '⧉';
+                meta.append(mark);
+            }
+            row.append(meta, edit);
+            row.addEventListener('click', (e) => {
+                // TWO ENTRIES, one rule (owner call 2026-12-17): the plain click
+                // is "switch THIS window" (main turns it into a focus when the
+                // machine is already on screen), the modifier is "open another
+                // window". Same verb the Servers menu calls.
+                if (e.metaKey || e.ctrlKey) {
+                    void openNew(t.name);
+                } else {
+                    void switchTo(t.name);
+                }
+            });
+            rows.append(row);
+        }
+    }
+
+    function setNote(text, isError) {
+        note.textContent = text || '';
+        note.hidden = !text;
+        note.classList.toggle('err', Boolean(isError));
+    }
+
+    async function switchTo(name) {
+        // NO same-name shortcut: whether clicking the CURRENT row does anything
+        // (reopen a user-closed Theia window) is MAIN's call — the renderer does
+        // not know the window state (close = disconnect, owner call 2026-12-17).
+        if (busy) {
+            return;
+        }
+        busy = true;
+        setNote('');
+        render();
+        try {
+            // The reply carries the AUTHORITATIVE state (main flipped `current`
+            // and started the IDE reload) — the rows are repainted from it,
+            // never from an optimistic local guess.
+            const reply = await api.switchTo(name);
+            state = reply.state;
+            if (reply.error) {
+                setNote(reply.error, true);
+            }
+        } catch (e) {
+            setNote('switch failed: ' + (e && e.message ? e.message : String(e)), true);
+        } finally {
+            busy = false;
+            render();
+        }
+    }
+
+    async function openNew(name) {
+        // Second window on `name`. `opened:false` without an error = the machine
+        // was already on screen and MAIN focused that window instead.
+        if (busy) {
+            return;
+        }
+        busy = true;
+        setNote('');
+        render();
+        try {
+            const reply = await api.openInNewWindow(name);
+            state = reply.state;
+            if (reply.error) {
+                setNote(reply.error, true);
+            }
+        } catch (e) {
+            setNote('open failed: ' + (e && e.message ? e.message : String(e)), true);
+        } finally {
+            busy = false;
+            render();
+        }
+    }
+
+    // Menu items / THEIA_REMOTE_AUTO_SWITCH change the session without touching
+    // this page — main pushes the new state so the highlight never drifts.
+    document.getElementById('empty-add').addEventListener('click', () => void api.openForm('add'));
+    document.getElementById('footer-add').addEventListener('click', () => void api.openForm('add'));
+
+    api.onState(next => { state = next; render(); });
+
+    api.state().then(next => { state = next; render(); });
+</script>
+</body>
+</html>

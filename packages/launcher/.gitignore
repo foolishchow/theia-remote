@@ -1,0 +1,6 @@
+# theia-remote-server launcher — the bundled CLI artifact is a build product
+# (built by build.mjs: esbuild bundles cli.ts + commander + yaml into one file),
+# so it stays out of git like theia's lib/. Rebuilt by the build chain
+# (npm --prefix packages/launcher run build, folded into packages/theia build).
+bin/
+node_modules/

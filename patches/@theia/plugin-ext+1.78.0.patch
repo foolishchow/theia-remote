@@ -1,0 +1,17 @@
+diff --git a/node_modules/@theia/plugin-ext/lib/main/browser/plugin-icon-theme-service.js b/node_modules/@theia/plugin-ext/lib/main/browser/plugin-icon-theme-service.js
+index 43fe994..8769520 100644
+--- a/node_modules/@theia/plugin-ext/lib/main/browser/plugin-icon-theme-service.js
++++ b/node_modules/@theia/plugin-ext/lib/main/browser/plugin-icon-theme-service.js
+@@ -359,7 +359,11 @@ let PluginIconTheme = class PluginIconTheme extends PluginIconThemeDefinition {
+             accept(rootFolder, this.rootFolderIcon);
+             this.hasFolderIcons = true;
+         }
+-        const rootFolderExpanded = associations.rootFolderExpanded || associations.folderExpanded;
++        // theia-remote: a theme that declares only `folder` gets no class for the expanded root
++        // folder, so the root row loses its icon on expand. Mirror the `folderExpanded === undefined`
++        // fallback above (VS Code #12727); an explicit `folderExpanded: null` keeps meaning no icon.
++        const rootFolderExpanded = associations.rootFolderExpanded
++            || (associations.folderExpanded === undefined ? rootFolder : associations.folderExpanded);
+         if (rootFolderExpanded) {
+             accept(rootFolderExpanded, this.rootFolderExpandedIcon);
+             this.hasFolderIcons = true;

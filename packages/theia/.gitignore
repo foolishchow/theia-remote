@@ -1,0 +1,19 @@
+# standard-ide: clean Theia baseline. Build artifacts are rebuildable — keep out of git.
+lib/
+src-gen/
+node_modules/
+# the retired v1 root pair.json (protocol-fold §6a-2 ③: generation retired,
+# pack-dist.mjs removes a stale one on every build; the LIVE manifest is
+# dist/pair.json, schema v2 — kept out of git the same as lib/)
+pair.json
+# External plugins (from theiaPlugins) are downloaded into plugins/ —
+# third-party .vsix deploy artifacts, not source. Keep out of git so the
+# baseline stays clean; re-fetch with `make plugins` (scripts/download-plugins.mjs).
+plugins/
+# downloader scratch + idempotency markers for plugins/ (markers must live
+# OUTSIDE plugins/ — readdirSync(plugins) feeds THEIA_DEFAULT_PLUGINS)
+.plugin-dl/
+# pair-dist delivery set (frontend.tar / backend-*.tar / v2 pair.json, packed
+# by scripts/pack-dist.mjs on every build) — build artifacts like lib/, kept
+# out of git.
+dist/

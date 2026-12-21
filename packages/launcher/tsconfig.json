@@ -1,0 +1,22 @@
+// 为什么存在:launcher 的 .ts 源由 esbuild 打包——esbuild 只剥类型不查类型,
+// 没有本文件时 (1) 类型全是装饰品(ResolvedConfig / ServerYaml 等接口无人校验,
+// `npm run typecheck` 是唯一检查面);(2) esbuild 逐文件上溯找 tsconfig 的 regime
+// 是全隐式默认(仓库根无 tsconfig)——launcher 无装饰器无 class field,那个坑
+// (见 packages/access/tsconfig.json 头注释)今天烧不到它,但声明过比碰巧没错强。
+// noEmit 纯检查(tsc 检查面在本文件,产物仍由 build.mjs 的 esbuild 出);但注意
+// esbuild 会读本文件影响产物:strict → alwaysStrict → bundle 顶部多一行
+// "use strict";(tsc 自家模块输出本就带它;commander/yaml 皆 TS 作者库,strict
+// 安全,smoke 已复验)。launcher 不进 host buildId,install tar 字节随源演进。
+{
+  "compilerOptions": {
+    "noEmit": true,
+    "strict": true,
+    "skipLibCheck": true,
+    "target": "es2022",
+    "module": "esnext",
+    "moduleResolution": "bundler",
+    "esModuleInterop": true,
+    "types": ["node"]
+  },
+  "include": ["src"]
+}

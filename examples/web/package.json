@@ -1,0 +1,11 @@
+{
+  "name": "@theia-remote/example-web",
+  "version": "0.0.2",
+  "private": true,
+  "description": "web demo — pure-router frontend server + independently-started backend services (§6a-2 process topology)",
+  "scripts": {
+    "build": "tsc -p .",
+    "copy-dist": "node scripts/copy-dist.mjs",
+    "start": "node lib/host.js 7779"
+  }
+}

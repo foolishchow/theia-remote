@@ -1,0 +1,355 @@
+name: Release
+
+# 发布流水线(github-prepare P-3.2 首版;接线与预演 = github-publish)。
+# 触发 = tag(v*),或手动 dispatch 到某个 tag ref(带 draft 开关,用于预演)。
+#
+# 图(单一写者:只有 publish 能写 Release):
+#
+#   version-gate ──> build(五平台矩阵,每平台装机烟测) ──> assemble ──┬─> publish
+#                                                                  └─> host(mac | win) ─┘
+#
+# assemble 只产 artifact(merged pair + 五平台交付 tar),host 只产安装包,publish 是
+# 唯一挂资产的 job —— 否则三个 job 会并发写同一个 Release。
+#
+# 交付集 = 3 类产物 / 11 个文件:pair.json + frontend.tgz + 五份安装 tar +
+# 三份宿主安装包 + SHA256SUMS.txt。曾经并存的 backend tar ×5 已停发(它与安装 tar
+# 同字节,两侧都没有消费者)。
+#
+# 确定性纪律(runner 钉版,不用 -latest):latest 会迁移(macos-latest 曾 2025-08
+# 整体 13→15),迁移后同 tag 重跑 = 跨 OS 重编 native → 交付 tar 变 → buildId
+# 漂移,击穿确定性(与 pack-dist noMtime 同族)。darwin-amd64 = macos-15-intel
+# (Actions 最后一个 x86_64 macOS 镜像,sunset 2027-08 届时再裁)。
+# windows 适配:`make` = 镜像内 mingw32-make 别名;tar 解包 = bsdtar(读端无确定性
+# 顾虑;打包端统一走 node tar@7 = pack-dist 本体);native 重编译 = 预装 VS 工具链。
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      draft:
+        description: '挂成 draft Release(预演:对账通过再手动发布)'
+        type: boolean
+        default: true
+
+jobs:
+  # —— 版本一致性 gate(先于重构建:不一致早 fail,不烧五平台构建机时)——
+  version-gate:
+    name: version gate (tag == root == packages/theia)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check tag / root / packages/theia versions agree
+        run: |
+          TAG="${GITHUB_REF_NAME#v}"
+          ROOT=$(node -p "require('./package.json').version")
+          THEIA=$(node -p "require('./packages/theia/package.json').version")
+          echo "tag=$TAG root=$ROOT theia=$THEIA"
+          test "$TAG" = "$ROOT" && test "$TAG" = "$THEIA"
+
+  build:
+    name: build + install smoke (${{ matrix.platform }}-${{ matrix.arch }})
+    needs: version-gate
+    strategy:
+      fail-fast: false # 单平台挂不取消其余平台(各自产出可独立诊断)
+      matrix:
+        include:
+          - { platform: darwin, arch: arm64, os: macos-15 }
+          - { platform: darwin, arch: amd64, os: macos-15-intel }
+          - { platform: linux, arch: x64, os: ubuntu-22.04 }
+          - { platform: linux, arch: arm64, os: ubuntu-22.04-arm }
+          - { platform: win32, arch: x64, os: windows-2022 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    env:
+      PLATFORM: ${{ matrix.platform }}-${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24 # 与 ci.yml 同钉 24
+
+      - name: Install dependencies
+        run: make install
+
+      # plugins 被 gitignore,每次都须显式下(缺失 = boot 时序变化 → 装机烟测 FAIL)
+      - name: Download Theia plugins
+        run: npm --prefix packages/theia run download:plugins
+
+      - name: Build artifact pair + install tar
+        run: make build
+
+      # —— 本平台装机烟测:解包安装 tar → 启动 → 端口探活 → 杀 ——
+      # (安装 tar 顶层 = 安装根本体:backend/ + plugins/ + bin/ + config/,无版本
+      # 壳目录;backend-half 分发,探活 = TCP 连通而非 HTTP 根 —— backend-only 无前端面)
+      - name: Install smoke test (unix)
+        if: runner.os != 'Windows'
+        run: |
+          set -e
+          cd packages/theia/dist
+          mkdir smoke-root && cd smoke-root
+          tar xzf ../theia-remote-server-*.tar.gz
+          ./bin/theia-remote-server --port 3001 > smoke.log 2>&1 &
+          SRV=$!
+          for i in $(seq 1 60); do
+            if node -e "require('net').connect(3001,'127.0.0.1').on('connect',()=>process.exit(0)).on('error',()=>process.exit(1))"; then echo "alive after ${i}s"; break; fi
+            sleep 1
+          done
+          cat smoke.log | tail -5 || true
+          node -e "require('net').connect(3001,'127.0.0.1').on('connect',()=>process.exit(0)).on('error',()=>process.exit(1))" || { echo 'install smoke: backend not listening on :3001'; exit 1; }
+          kill $SRV 2>/dev/null || true
+
+      - name: Install smoke test (windows)
+        if: runner.os == 'Windows'
+        run: |
+          Set-Location packages/theia/dist
+          New-Item -ItemType Directory smoke-root | Out-Null
+          Set-Location smoke-root
+          $tar = (Get-ChildItem ../theia-remote-server-*.tar.gz).FullName
+          tar xzf $tar
+          $p = Start-Process -FilePath node -ArgumentList "bin\theia-remote-server","--port","3001" -PassThru -RedirectStandardOutput smoke.log -RedirectStandardError smoke-err.log
+          $ok = $false
+          foreach ($i in 1..60) {
+            $c = New-Object Net.Sockets.TcpClient
+            try { $c.Connect('127.0.0.1', 3001); $ok = $true } catch {} finally { $c.Close() }
+            if ($ok) { break } else { Start-Sleep 1 }
+          }
+          Get-Content smoke.log -Tail 5
+          if (-not $ok) { throw 'install smoke: backend not listening on :3001 after 60s' }
+          taskkill /PID $p.Id /T /F
+
+      # —— 上传矩阵 artifact(终装配原料)——
+      # 每平台都带自己的 frontend.tgz:终装配只用 linux-x64 那一份(同源确定性 tar
+      # 必同字节),但 merge 的**三元组一致性校验**是跨机漂移的唯一哨兵 —— 哨兵响了
+      # 之后手边必须有两份真字节可比(2026-12-19:win32 的 frontend 确实不同,而它
+      # 当时没上传,只能靠 sha 猜差异)。
+      - name: Upload dist artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.platform }}-${{ matrix.arch }}
+          path: |
+            packages/theia/dist/pair.json
+            packages/theia/dist/frontend.tgz
+            packages/theia/dist/theia-remote-server-*.tar.gz
+          retention-days: 7
+          if-no-files-found: error
+
+      - name: Upload frontend (single source, linux-x64 only)
+        if: matrix.platform == 'linux' && matrix.arch == 'x64'
+        uses: actions/upload-artifact@v4
+        with:
+          name: frontend-tgz
+          path: packages/theia/dist/frontend.tgz
+          retention-days: 7
+          if-no-files-found: error
+
+  # —— 终装配:合并五平台 → 唯一 pair.json → 只产 artifact(不碰 Release)——
+  assemble:
+    name: merge + release set
+    needs: build
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      # pack-dist 自己要 tar / yaml 两个纯 JS 依赖 —— 这个 job 不构建产物,所以
+      # 只装依赖不跑脚本(2026-12-19 预演实测:漏了这步 = ERR_MODULE_NOT_FOUND 'tar')。
+      - name: Install dependencies (merge tooling only)
+        run: npm ci --ignore-scripts
+
+      # 每个 artifact 落入各自子目录(v4 默认:download-path/<artifact-name>/…)
+      - name: Download matrix artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: matrix-dist
+
+      - name: Place frontend into the linux-x64 input (merge consumes one per set)
+        run: |
+          set -e
+          cp matrix-dist/frontend-tgz/frontend.tgz matrix-dist/dist-linux-x64/frontend.tgz
+          ls matrix-dist/dist-*/
+
+      # merge:五输入 → 唯一 pair.json(backends[] 全平台,排序;frontend 三元组
+      # 跨输入逐字一致校验 = 跨机确定性对账)+ tar 集拷贝
+      - name: Merge per-platform dists into one release set
+        run: |
+          set -e
+          node packages/theia/scripts/pack-dist.mjs --merge --out dist-release \
+            matrix-dist/dist-darwin-amd64 \
+            matrix-dist/dist-darwin-arm64 \
+            matrix-dist/dist-linux-arm64 \
+            matrix-dist/dist-linux-x64 \
+            matrix-dist/dist-win32-x64
+          ls -la dist-release/
+
+      # 版本 gate(终装配复核):merged pair.json 的 version == tag
+      - name: Check merged pair version == tag
+        run: |
+          TAG="${GITHUB_REF_NAME#v}"
+          VER=$(node -p "require('./dist-release/pair.json').pair.version")
+          N=$(node -p "require('./dist-release/pair.json').backends.length")
+          ID=$(node -p "require('./dist-release/pair.json').pair.buildId")
+          echo "tag=$TAG merged=$VER backends=$N buildId=$ID"
+          test "$TAG" = "$VER" && test "$N" -eq 5
+
+      - name: Upload the release set
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-set
+          path: dist-release/*
+          retention-days: 7
+          if-no-files-found: error
+
+  # —— 宿主安装包:mac arm64 + mac x64 两份 dmg,win x64 一份 nsis(未签名)——
+  # 包内烧的是 merged pair(Release 的唯一权威):前端包与平台无关,而宿主是
+  # "某一份 pairing 的消费者" —— 烧单平台 pair 会让 mac 包只认 mac backend。
+  # 绑定校验归 scripts/package.mjs(先于打包:sha256 + schemaVersion + buildId),
+  # 这里只打印对账,不重复判断。
+  host:
+    name: host installer (${{ matrix.target }})
+    needs: assemble
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: mac, os: macos-15 }
+          - { target: win, os: windows-2022 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      # 只要宿主自己的依赖(全提升到根);不跑 rebuild / plugins —— 那是产物的活。
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build the host (tsc + renderer copy)
+        run: npm --prefix packages/electron run build
+
+      - name: Download the merged release set
+        uses: actions/download-artifact@v4
+        with:
+          name: release-set
+          path: release-set
+
+      # 注入 pairing:宿主打包的输入就是 packages/electron/dist(pair.json + tgz)。
+      # node -e 而不是 cp —— 两个 runner 的 shell 不同,这里是唯一跨平台写法。
+      - name: Inject the merged pairing into the host's dist
+        run: |
+          node -e "const fs=require('fs');fs.mkdirSync('packages/electron/dist',{recursive:true});for(const f of ['pair.json','frontend.tgz'])fs.copyFileSync('release-set/'+f,'packages/electron/dist/'+f);"
+          node -e "const p=require('./packages/electron/dist/pair.json');console.log('[host] pairing',p.pair.buildId,'version',p.pair.version,'backends',p.backends.length)"
+
+      - name: Package the host (unsigned)
+        run: node packages/electron/scripts/package.mjs ${{ matrix.target }}
+
+      # 产物名必须带 merged buildId —— 否则装的人无法知道自己装的是哪份 pairing。
+      # 断言面 = 真交付物(*.dmg / *.exe)。electron-builder 还会在 release/ 里留下
+      # `.icon-icns`、`.icon-ico`、`*.blockmap`、`latest*.yml` 这类副产物 ——
+      # 用「排除法」断言就会把它们当成交付物(2026-12-19 实测:.icon-icns 不 carry
+      # buildId 而让两台 runner 同时红,包其实已经打好了)。所以这里正面列交付扩展名。
+      - name: Assert the artifact name carries the pairing
+        run: |
+          node -e "const fs=require('fs'),id=require('./packages/electron/dist/pair.json').pair.buildId;const f=fs.readdirSync('packages/electron/release').filter(x=>/\.(dmg|exe)$/.test(x));if(!f.length)throw new Error('no installer produced');for(const x of f){if(!x.includes(id))throw new Error('installer '+x+' does not carry buildId '+id);}console.log('[host] installers',f.join(', '))"
+
+      - name: Upload the installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: host-${{ matrix.target }}
+          path: |
+            packages/electron/release/*.dmg
+            packages/electron/release/*.exe
+          retention-days: 7
+          if-no-files-found: error
+
+  # —— 唯一写者:把 release set + 三个安装包 + sha256 收据挂上 Release ——
+  publish:
+    name: attach release assets
+    needs: [assemble, host]
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    permissions:
+      contents: write # 唯一持有写权限的 job(单一写者纪律)
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      # 下载面用**独立目录**,不叫 `assets/` —— 仓库自己就有一个 `assets/`(4 个 SVG),
+      # checkout 之后它就在工作区里,收据遍历会把仓库文件当成发布资产(2026-12-19 实测:
+      # SHA256SUMS.txt 里多出 4 行 icons/*.svg,而它们并不在 Release 上)。
+      # 收据必须只描述**这一份 Release**。
+      - name: Download the release set
+        uses: actions/download-artifact@v4
+        with:
+          name: release-set
+          path: release-assets
+
+      - name: Download the host installers
+        uses: actions/download-artifact@v4
+        with:
+          pattern: host-*
+          path: release-assets/host
+
+      # 两条版本线不同源(产物 / 宿主),只断言都在、都非空 —— 相等是今天的巧合,不是契约。
+      - name: Report both version lines
+        run: |
+          PAIR=$(node -p "require('./release-assets/pair.json').pair.version")
+          ID=$(node -p "require('./release-assets/pair.json').pair.buildId")
+          HOSTV=$(node -p "require('./packages/electron/package.json').version")
+          echo "artifact version=$PAIR buildId=$ID · host version=$HOSTV"
+          test -n "$PAIR" && test -n "$ID" && test -n "$HOSTV"
+
+      # 收据里的路径 = Release 上的资产名,所以写收据前必须先摊平:host 安装包是按 job
+      # 落到 `release-assets/host/host-mac/…` 的,直接遍历会写出
+      # `host/host-mac/x.dmg` 这种下载者解析不了的路径 —— v0.0.2 实测正是如此
+      # (3 个安装包的 sha 都对,路径全错,`shasum -c` 直接找不到文件)。
+      - name: Flatten the host installers into the asset root
+        run: |
+          set -e
+          find release-assets/host -type f \( -name '*.dmg' -o -name '*.exe' \) -exec mv -v {} release-assets/ \;
+          rm -rf release-assets/host
+          ls -la release-assets/
+
+      # 收据:下载的人能自己核对(与产物名里的 buildId 互为交叉证据)。
+      # 平坦性在这里再断言一次:摊平步骤若被绕过,收据必须**拒绝**而不是写出一份谎话。
+      - name: Write the sha256 receipt
+        run: |
+          node -e "
+            const fs=require('fs'),path=require('path'),crypto=require('crypto');
+            const dir='release-assets';
+            const entries=fs.readdirSync(dir,{withFileTypes:true});
+            const nested=entries.filter(e=>e.isDirectory()).map(e=>e.name);
+            if (nested.length) { console.error('[receipt] the asset tree is not flat: '+nested.join(', ')+' — a receipt names files the release has'); process.exit(1); }
+            const rows=entries.filter(e=>e.isFile()).map(e=>e.name)
+              .filter(n=>n!=='SHA256SUMS.txt' && !/\.(blockmap|ya?ml)$/.test(n)).sort()
+              .map(n=>crypto.createHash('sha256').update(fs.readFileSync(path.join(dir,n))).digest('hex')+'  '+n);
+            fs.writeFileSync(path.join(dir,'SHA256SUMS.txt'),rows.join('\n')+'\n');
+            console.log(rows.join('\n'));
+          "
+
+      - name: Attach release assets
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            release-assets/pair.json
+            release-assets/frontend.tgz
+            release-assets/theia-remote-server-*.tar.gz
+            release-assets/*.dmg
+            release-assets/*.exe
+            release-assets/SHA256SUMS.txt
+          generate_release_notes: true
+          # 预演开关(repo variable):首发那一跑先挂成 draft,对账/装机通过再转正式。
+          # 变量名 RELEASE_DRAFT=1 → draft;平时不设 = 直接发布。
+          draft: ${{ (github.event_name == 'workflow_dispatch' && inputs.draft) || vars.RELEASE_DRAFT == '1' }}

@@ -1,0 +1,21 @@
+{
+  "name": "theia-remote-server-launcher",
+  "version": "0.0.2",
+  "license": "MIT",
+  "private": true,
+  "description": "installable theia-remote backend launcher — boots one self-contained Theia backend from an unpacked install root (config-driven, commander CLI, yaml config)",
+  "bin": {
+    "theia-remote-server": "bin/theia-remote-server.cjs"
+  },
+  "scripts": {
+    "build": "node build.mjs",
+    "typecheck": "tsc -p ."
+  },
+  "devDependencies": {
+    "@types/node": "^24",
+    "commander": "^12.1.0",
+    "esbuild": "^0.28.2",
+    "typescript": "~6.0.3",
+    "yaml": "^2"
+  }
+}

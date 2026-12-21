@@ -1,0 +1,14 @@
+// 为什么存在:access 的 theiaExtensions 指向裸 TS 源,esbuild 直译这些文件时逐文件向上
+// 找最近的 tsconfig.json 决定装饰器语义。没有本文件时 experimentalDecorators 默认
+// false → @injectable() 被按 ES 原生装饰器处理,且 build 无 target(= esnext)→ `@(...)`
+// 语法原样进 bundle → 引擎解析炸(SyntaxError: Invalid or unexpected token,2026-12-12
+// 实测)。Theia 自家包不受影响:它们走预编译 JS(__decorate 已在包内)。
+// useDefineForClassFields:false 对齐 Theia 的装饰器属性注入语义。
+// 注意:本文件在身份面内(scripts/identity.mjs 的清单);改它必须连带重铸产物(改任何 src 文件或
+// 干净重建),marker 不会自己感知。
+{
+  "compilerOptions": {
+    "experimentalDecorators": true,
+    "useDefineForClassFields": false
+  }
+}

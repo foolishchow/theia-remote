@@ -1,0 +1,234 @@
+# theia-remote-server — the installable edge
+
+The **installable** form of the backend: a self-contained archive you unpack anywhere and start with
+one command. It runs **one** Theia backend behind a TCP **edge** owned by the launcher: the launcher
+binds the user-facing `--hostname`/`--port`, spawns the backend as a **child** bound to an
+internal-only socket (`--socket-path`; a named pipe on Windows), and proxies every byte — WebSocket
+upgrades byte-transparently (head replayed verbatim, raw duplex splice, `Host` as arrived), plain
+HTTP minus hop-by-hop headers.
+
+The launcher's edge is this form's **authentication point** (see Auth). Hosts connect to what it
+starts; the archive ships the **backend half only**.
+
+`--socket-path` comes from `patches/@theia/core+<version>.patch`: the Theia version line has no
+socket-path flag upstream, so the root `postinstall` runs `patch-package` against `node_modules` and
+the artifact build inlines the result — a fresh clone gets it automatically. A Theia version bump
+makes patch-package fail loudly ("patch file name does not match the installed version"), which is
+the explicit crossing point where the patch must be re-based (or retired, if upstream has landed it).
+
+**Rebasing the patch** (this procedure was used for both 1.77 and 1.78): edit the compiled
+`node_modules/@theia/core/lib/node/backend-application.{js,d.ts}` directly, then run
+`npx patch-package @theia/core`. It writes `patches/@theia+core+<version>.patch` (newer patch-package
+versions flatten the scope into the file name); move it to `patches/@theia/core+<version>.patch`,
+which is the layout this repo uses and patch-package still reads. Verify by deleting `node_modules`
+and running `npm install`: the log must say `@theia/core@<version> ✔`, and the patched lines must be
+present in the reinstalled file.
+
+**Runtime floor.** `backend.node.min` in `config/server.yaml` is a **product promise**, not a
+by-product of the build machine. It is 24, pinned in `packages/theia/scripts/pack-dist.mjs`
+(`NODE_RUNTIME_FLOOR`) rather than derived from whichever node ran the build. The launcher enforces
+it as a hard gate before spawning anything (`node >= 24 required, found 22.x`). The 1.78 artifact
+does start and serve on Node 22 — but all 100 probe gates ran on Node 24, so "it starts" is not "it
+was tested". Lowering the floor requires a green probe run on the lower Node first.
+
+**Process model**: launcher (edge) + backend (child). The backend's exit code propagates 1:1 (no
+zombie launcher under systemd), `SIGINT`/`SIGTERM` are forwarded so Theia's own graceful shutdown
+runs, and a `SIGKILL`ed launcher is covered by `THEIA_PARENT_PID` (Theia's stock parent-alive check,
+5 s poll). There is deliberately **no restart policy** — that is systemd's or launchd's jurisdiction.
+
+## Build
+
+`packages/launcher` is a **workspace member**: its build dependencies (`commander@12`, `esbuild`,
+`typescript`) come from the root `npm ci`, not from a local `node_modules`. The test is "builds after
+`npm ci`", not "builds on this machine".
+
+```sh
+npm --prefix packages/launcher run build       # bundle the launcher
+npm --prefix packages/launcher run typecheck   # tsc --noEmit, strict — the only check on the .ts
+                                               # sources (esbuild strips types without checking)
+make build                                     # the whole chain
+```
+
+The chain is `theia generate/copy` + `esbuild.mjs` (both halves) → `launcher/build.mjs` (bundles
+`commander` and `yaml` into a single `launcher/bin/theia-remote-server.cjs`) →
+`scripts/pack-dist.mjs --half backend` (stages `lib/backend/`, `lib/webview/`, `plugins/`, `bin/`,
+`config/` and tars them; `pair.json` comes from the manifest step). It produces:
+
+```
+packages/theia/dist/theia-remote-server-<version>-<platform>-<arch>.tar.gz
+```
+
+## Install and run
+
+Prerequisite: a `node` >= `backend.node.min` on `PATH`. **Node is not bundled.** Nothing else is
+needed — there is no `npm install` step.
+
+```sh
+mkdir srv && tar xzf theia-remote-server-0.0.2-linux-x64.tar.gz -C srv
+./srv/bin/theia-remote-server --port 3001     # one backend behind one edge on :3001
+```
+
+The archive layout (`<installRoot>`, flat — no wrapper directory):
+
+```
+bin/theia-remote-server      the bundled launcher (commander + yaml, zero node_modules)
+config/server.yaml           default configuration (--config points elsewhere)
+lib/backend/main.js          the backend bundle entry
+lib/webview/…                webview static assets
+plugins/<name>/…             builtin plugins (loaded through THEIA_DEFAULT_PLUGINS)
+package.json, product.json   app-root files the backend bundle reads
+```
+
+The `lib/` layer is Theia's app-root convention, not decoration: the generated backend entry
+hardcodes `process.env.THEIA_APP_PROJECT_PATH = path.resolve(__dirname, '..','..')`
+(unconditionally — it overrides the environment), so `projectPath` is two levels above the entry. A
+flat `backend/main.js` entry would derive the *parent* of the install root and break every
+`projectPath`-relative path (the webview static root is `<projectPath>/lib/webview/pre`, so
+`/webview/*` would 404).
+
+## Configure
+
+Resolution per key: **CLI flag > config file > built-in default**.
+
+```sh
+./bin/theia-remote-server [--config <path>] [--port <n>] [--hostname <host>]
+                          [--workspace <dir>] [--data-dir <dir>]
+```
+
+Boot order: the edge binds **before** the backend spawns, so a port conflict (`EADDRINUSE`) dies in
+milliseconds with exit 1. Requests arriving while the backend is still booting wait on its readiness
+promise, so the boot window is seamless — the backend reports its internal bind over Theia's own
+electron-style IPC channel (`process.send(addressInfo)`).
+
+`config/server.yaml` is generated by the packer; edit it freely:
+
+```yaml
+platform: linux-x64
+identityVersion: 1      # rule generation; `code`'s prefix carries the same number
+deps: b1-…              # the declared dependency set (Theia + plugins + node floor)
+ecore: b1-…             # the contract this shell offers a frontend
+edgecore: b1-…          # the wire surface this edge offers a frontend (see src/wire.ts)
+code: b1-…              # the implementation — also the release tag and the asset name
+
+backend:
+  entry: lib/backend/main.js
+  node:
+    min: 24
+  logFile: ""           # "" = <dataDir>/<prefix>/logs/backend.log · "off" = console only
+
+defaults:
+  hostname: 127.0.0.1
+  port: 3000
+  dataDir: ~/.local/share/theia-remote
+  prefix: default
+
+auth:
+  token: ""             # e.g. `openssl rand -hex 32`; empty = no auth
+
+env:
+  THEIA_APP_PROJECT_PATH: <installRoot>   # the launcher replaces this at runtime
+  THEIA_DEFAULT_PLUGINS: "local-dir:./plugins/…,…"
+```
+
+- `backend.logFile` — where the backend's output goes. The default is
+  `<dataDir>/<prefix>/logs/`, next to the persistent home. There are two files because two
+  mechanisms carry different lines:
+  - **`backend.log`** — Theia's own sink (the launcher passes `--log-file`; `ILogger` lines only).
+    Theia owns its lifecycle: truncated at start, the previous file kept as
+    `backend.log.<iso-time>.old`.
+  - **`backend.console.log`** — the child's raw stdout/stderr (generated-entry progress lines,
+    third-party warnings), rotated the same way by the launcher. It has to be a file because
+    `--log-file` is a **tee** (Theia prints to the console *and* writes the file), so inheriting
+    stdio would keep spraying backend lines into the edge's stream.
+
+  The point of the whole arrangement: **the edge's console carries only the edge's own lines** — one
+  process, one stream, no `[backend:…]` misattribution. `logFile: "off"` means no files at all.
+- `defaults.hostname` / `defaults.port` address the **edge**. The child backend listens on an
+  internal socket (pid-scoped in the OS temporary directory, unlinked on exit) and is never
+  user-facing.
+- Persistent state lives under `<dataDir>/<prefix>/{config,workspace}` and survives restarts; the
+  workspace is seeded once and never overwritten. `config/settings.json` is a machine seed (trust
+  pre-decided, plus `workspace.preserveWindow: true` so the stock workspace-switch commands reload in
+  place — their default `window.open` path is a silent no-op in popup-blocking browser tabs and in
+  the desktop webview hosts): written when absent, migrated while it still matches an older seed,
+  never clobbering a user-edited file.
+
+## Auth
+
+```yaml
+auth:
+  token: <secret>     # e.g. `openssl rand -hex 32`; empty or absent = auth off
+```
+
+When set, **every** request — plain HTTP and WebSocket upgrade alike — must carry
+
+```
+Authorization: Bearer <secret>
+```
+
+or it is rejected with 401 (`www-authenticate: Bearer`) before any dial to the backend. A consumed
+credential is stripped from what gets forwarded, so the backend never sees it. No CLI flag and no
+environment variable carries the token by design: argv leaks through `ps`, so the config file is the
+only secret carrier.
+
+Who sends the header: the **relay hosts** (web gateway, desktop main process) — server-side processes
+that can set headers. A browser never connects to this edge directly, because a browser's
+`new WebSocket()` cannot set request headers; that is exactly why the protocol puts the only
+credential on the host-side plane. A host consuming an authenticated launcher injects the header on
+its forwards; the demo fleet's tokens live in `examples/backends.json` (one per machine), and the
+reference hosts inject them on both planes.
+
+### `GET /brand` (pre-auth)
+
+The one endpoint served **before** any credential check, because a consumer must be able to check
+identity before wiring a session (and a machine picker probes without credentials). It is answered by
+the edge itself and never dialed through to the backend:
+
+```json
+{"product":"theia-remote-server","platform":"linux-x64","identityVersion":1,
+ "deps":"b1-…","ecore":"b1-…","edgecore":"b1-…","code":"b1-…","ready":true}
+```
+
+- the four keys — the pair identity, derived from source by `scripts/identity.mjs` and stamped into
+  `config/server.yaml` by the packer. A consumer compares `deps` / `ecore` / `edgecore` and ignores
+  `code` (§1a wide pairing), so a mismatch means wrong machine, stale cache or a mixed fleet, and it
+  refuses with a clear message instead of misbehaving silently. `null` means an unstamped install:
+  treat it as "check impossible" — an absent key is unjudgeable, never a match.
+- `ready` — the spawned backend has reported its bind **at least once** (ever-ready, not
+  currently-alive; this is what a machine picker probes).
+- Brand is a **matching** signal, orthogonal to `__from__` routing and token trust. It is not
+  authentication: a hostile backend can claim any brand. The version disclosure it implies is
+  accepted by design.
+
+When auth is **off** and the edge binds a non-loopback hostname, the launcher warns loudly at boot —
+that is an open IDE on the network. Loopback with auth off is the local-development default and stays
+silent.
+
+## Known simplifications
+
+- **WebSocket auth is handshake-only** — revoking or rotating a token does not kill established
+  connections (reconnecting covers it).
+- **One token, no list** — revoking one principal means rotating for everyone.
+- **No 401 audit line** in the launcher log yet; a fronting proxy's access log covers it meanwhile.
+- **Plaintext transport** — the edge speaks plain HTTP. A non-loopback bind must be fronted by a TLS
+  reverse proxy (caddy, nginx, oauth2-proxy), which is also where a user-facing OIDC login belongs.
+  The launcher stays a service-tier credential plane.
+
+## Disciplines
+
+- The packer produces **one tarball per platform**: the install tarball, which carries the backend
+  half plus `bin/` and `config/`. There is no second "backend tarball" — it was the install tarball
+  minus those two directories, so shipping both shipped the same bytes twice, and nothing consumed it
+  once hosts stopped unpacking backends. `pair.json`'s `backends[].tar` points at the install
+  tarball, so the manifest fingerprints the file a deployer actually downloads.
+- The launcher bundle is deterministic (no timestamps), and `launcher/bin/` is gitignored — rebuilt
+  by the chain, like `lib/`.
+- Sources live in `src/`: `cli.ts` (the commander surface, boot gates, edge/spawn orchestration),
+  `config.ts` (the `server.yaml` contract and the CLI > file > default chain), `home.ts` (the
+  persistent home), `spawn.ts` (backend lifecycle: IPC readiness, signal forwarding, exit
+  propagation), `proxy.ts` (the TCP edge). esbuild inlines the imports, so the artifact stays one
+  self-contained file.
+- The edge's wire discipline mirrors `examples/web`'s relay (WebSocket head replay plus raw duplex
+  splice with backpressure, HTTP minus hop-by-hop headers). It is inlined rather than imported
+  because the launcher must remain a self-contained bundle — and the copy deliberately does not flow
+  back into the example: the example is the zero-promise demo, this is the production face.

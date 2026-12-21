@@ -1,0 +1,17 @@
+# Dependencies (root; the workspace's packages share it)
+node_modules/
+
+# Public snapshot export (scripts/make-snapshot.mjs) — a projection of the
+# tracked surface, never a source of truth.
+.snapshot/
+
+# Local release merge output (pack-dist --merge), mirrors the CI dist-release/.
+dist-release/
+
+# Probe scratch: the backend contract probe keeps Theia's config dir here so a
+# run cannot touch a real one.
+tests/probe-shots/theia-config/
+
+# Shell build output (tsc + copy-renderer)
+examples/web/lib/
+packages/electron/lib/

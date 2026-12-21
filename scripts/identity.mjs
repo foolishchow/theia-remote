@@ -1,0 +1,245 @@
+/**
+ * identity.mjs — identity is four keys derived from SOURCE, in one place.
+ *
+ *   deps       the box contents: Theia versions + plugin name@version + node floor
+ *              (frontend ↔ backend can talk)
+ *   ecore      the surface the shell offers the artifact (changed = unsupported)
+ *   edgecore   the surface the edge offers the artifact on the wire — /brand shape,
+ *              auth rewrite, cookie jar, __from__ parsing, REST/WS paths
+ *              (frontend ↔ edge can talk)
+ *   code       our implementation: artifact sources + the shell's contract surface
+ *              + the recipe (tag, asset names, /brand id)
+ *
+ * Bytes are NOT identity: every asset carries a sha256 and it is only verified.
+ *
+ * ONE IMPLEMENTATION. The packer (`pack-dist.mjs`) and the shell's builder
+ * (`package.mjs`) import this module; neither may compute a key of its own.
+ *
+ * GENERATION. These are hashes of sources *under a set of rules*, and the rules
+ * can change — normalization, input set, the algorithm. Without a generation,
+ * the same string could mean two things under two rule sets and `pair.json`
+ * would have no way to say which rules made it. So every value is stamped
+ * `b<generation>-<hash12>`, `pair.identityVersion` carries the same number, and
+ * the two are derived from ONE constant: changing the rules means incrementing
+ * it here, and values under an old prefix are never recomputed or reused.
+ *
+ * HASH RULES — the contract that makes "same source, same identity" mean
+ * something. They are platform-independent on purpose: `code-gate` compares the
+ * tag made on a developer's machine with the value CI recomputes on
+ * ubuntu-22.04, and the build matrix also runs Windows.
+ *
+ *   - hash RELATIVE paths and contents only: no mtime, no mode, no owner;
+ *   - separate paths with `/` always — never `path.sep` (Windows returns `\`);
+ *   - sort by UTF-8 byte order (`Buffer.compare`), never `localeCompare`;
+ *   - normalize contents to LF — a CRLF worktree must not move the identity;
+ *   - entries are case-sensitive by bytes; never depend on the filesystem's
+ *     case folding (macOS APFS is case-insensitive by default);
+ *   - paths must be ASCII (macOS stores names NFD, Linux NFC — non-ASCII names
+ *     would hash differently for the same visual path);
+ *   - do not follow symlinks, do not read `.git/`, `lib/` or `dist/`.
+ */
+import { createHash } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
+import { existsSync, lstatSync, readdirSync, readFileSync } from 'node:fs';
+import { dirname, join, relative } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const HERE = dirname(fileURLToPath(import.meta.url));
+export const REPO_ROOT = join(HERE, '..');
+
+/** Bump when the rules change (normalization, input set, algorithm). */
+export const IDENTITY_GENERATION = 1;
+
+/** Runtime floor = a PRODUCT promise, not a build machine's by-product.
+ *  It used to be `min: ${process.versions.node}` in the packer: the same source
+ *  minted on node 22 promised 22, on node 24 promised 24 — changing build
+ *  machines changed an outward promise, and that promise is a hard gate
+ *  ("node >= 24 required, found 22.x"). The promise is explicit and measured
+ *  (2026-12-18, A-020): the 1.78 backend does start on node 22.23.3, but the
+ *  three probes (95 gates) have only ever run on node 24, so plugin host / pty
+ *  / ripgrep are unmeasured there. To lower it: run 7/33/55 green on 22 first,
+ *  then change this constant — not the other way round. */
+export const NODE_RUNTIME_FLOOR = 24;
+
+export const IDENTITY_KEYS = ['deps', 'ecore', 'edgecore', 'code'];
+
+/** `code` inputs = artifact sources + shell contract sources + recipe.
+ *  `ecore`/`edgecore` inputs are inside this set on purpose: a contract edit
+ *  that moved only `ecore` would leave `code` (the tag) unchanged, and the tag
+ *  would already exist, so the change could never be published. */
+export const IDENTITY_FACE_LIVE = [
+    // artifact sources
+    'packages/access/src/',
+    'packages/access/package.json',
+    'packages/access/tsconfig.json',
+    'packages/launcher/src/',
+    'packages/launcher/package.json',
+    'packages/launcher/tsconfig.json',
+    'packages/theia/scripts/',
+    'packages/theia/esbuild.mjs',
+    'packages/theia/gen-esbuild.browser.mjs',
+    'packages/theia/gen-esbuild.node.mjs',
+    'packages/theia/product.json',
+    'packages/theia/package.json',
+    'patches/',
+    // recipe inputs
+    'package-lock.json',
+    // ecore: the shell's declared surface
+    'packages/electron/src/contract/',
+    'packages/electron/src/main/theia/capabilities.ts',
+    'packages/electron/src/renderer/theia-preload.js',
+];
+
+/** Declared but not created yet. A directory that does not exist cannot be
+ *  excluded, so these are carried as an explicit promise instead of a comment:
+ *  the moment one appears the exporter fails and demands it be moved up. */
+export const IDENTITY_FACE_PENDING = [];
+
+export const IDENTITY_FACE = [...IDENTITY_FACE_LIVE, ...IDENTITY_FACE_PENDING];
+
+/** True when a repo-relative path is inside the identity face. */
+export const isIdentityFace = rel => IDENTITY_FACE.some(p => rel.startsWith(p));
+
+/** The surface each key is derived from. `deps` is not a file set (it is read
+ *  from declarations), so it has no entry here. */
+export const ECORE_FACE = [
+    'packages/electron/src/contract/',
+    'packages/electron/src/main/theia/capabilities.ts',
+    'packages/electron/src/renderer/theia-preload.js',
+];
+export const EDGECORE_FACE = ['packages/launcher/src/wire.ts'];
+
+const sha256 = buf => createHash('sha256').update(buf).digest('hex');
+const stamp = hash => `b${IDENTITY_GENERATION}-${hash.slice(0, 12)}`;
+
+/** Walk `rel` (file or directory) and return `path:content` lines, sorted by
+ *  path bytes. Symlinks are refused rather than followed. */
+function collect(root, rel, out = []) {
+    const abs = join(root, rel);
+    if (!existsSync(abs)) {
+        throw new Error(`identity: face entry missing: ${rel} (a declared input that does not exist is a lie)`);
+    }
+    if (/[^\x20-\x7e]/.test(rel)) {
+        throw new Error(`identity: non-ASCII path in the face: ${rel} (macOS NFD vs Linux NFC would hash differently)`);
+    }
+    const st = lstatSync(abs);
+    if (st.isSymbolicLink()) {
+        throw new Error(`identity: refusing to follow a symlink inside the face: ${rel}`);
+    }
+    if (st.isDirectory()) {
+        const names = readdirSync(abs).sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b)));
+        for (const name of names) collect(root, `${rel}/${name}`, out);
+        return out;
+    }
+    const body = readFileSync(abs, 'utf8').replace(/\r\n/g, '\n');
+    out.push(`${rel}:${sha256(Buffer.from(body, 'utf8'))}`);
+    return out;
+}
+
+/** Hash a declared set of paths. Sections are labelled so two sets cannot
+ *  alias each other, and sorted by path bytes for a platform-independent order. */
+export function hashFace(root, face, label) {
+    const lines = [];
+    for (const entry of face) collect(root, entry.replace(/\/$/, ''), lines);
+    lines.sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b)));
+    return sha256(Buffer.from(`${label}\n${lines.join('\n')}\n`, 'utf8'));
+}
+
+/** `deps` — the DECLARED box: Theia versions, plugin name@version, node floor.
+ *  Declared, not expanded: builtin 1.108.2 expands to ~90 plugins, and hashing
+ *  the expansion would move the key on every upstream repack.
+ *  The node floor is read from this module's constant — never from `pair.json`
+ *  (that is an output, and reading it back would be a cycle). */
+export function depsText(root = REPO_ROOT) {
+    const pkg = JSON.parse(readFileSync(join(root, 'packages/theia/package.json'), 'utf8'));
+    const lines = [`node:${NODE_RUNTIME_FLOOR}`];
+    for (const name of Object.keys(pkg.dependencies ?? {}).filter(n => n.startsWith('@theia/')).sort()) {
+        lines.push(`theia:${name}@${pkg.dependencies[name]}`);
+    }
+    for (const name of Object.keys(pkg.theiaPlugins ?? {}).sort()) {
+        const url = String(pkg.theiaPlugins[name]);
+        const matches = [...url.matchAll(/(\d+\.\d+\.\d+)/g)];
+        const version = matches.length ? matches[matches.length - 1][1] : 'unknown';
+        lines.push(`plugin:${name}@${version}`);
+    }
+    return lines.sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b))).join('\n');
+}
+
+/** All four keys for the tree at `root`. Pure function of the sources. */
+export function deriveIdentity(root = REPO_ROOT) {
+    const deps = stamp(sha256(Buffer.from(depsText(root), 'utf8')));
+    const ecore = stamp(hashFace(root, ECORE_FACE, 'ecore'));
+    const edgecore = stamp(hashFace(root, EDGECORE_FACE, 'edgecore'));
+    const recipe = `deps:${deps}\nnode:${NODE_RUNTIME_FLOOR}\n`;
+    const code = stamp(sha256(Buffer.from(
+        hashFace(root, IDENTITY_FACE_LIVE, 'code') + '\n' + recipe, 'utf8')));
+    return { identityVersion: IDENTITY_GENERATION, deps, ecore, edgecore, code };
+}
+
+/** Face entries that do not match a tracked file — the exporter's tripwire.
+ *  Live entries must match; pending entries must NOT (a directory that appears
+ *  while still declared pending would silently leave the identity face). */
+export function identityFaceViolations(root = REPO_ROOT) {
+    const out = [];
+    for (const entry of IDENTITY_FACE_LIVE) {
+        if (!existsSync(join(root, entry))) {
+            out.push(`identity-face entry matches no file: ${entry}`);
+        }
+    }
+    for (const entry of IDENTITY_FACE_PENDING) {
+        if (existsSync(join(root, entry))) {
+            out.push(`identity-face entry is declared pending but now exists: ${entry} — move it into IDENTITY_FACE_LIVE in scripts/identity.mjs`);
+        }
+    }
+    return out;
+}
+
+/** Repo-relative paths inside the face with uncommitted changes (R-4.3).
+ *  A tree with no git metadata (the exported snapshot) has nothing uncommitted,
+ *  so the check passes there — it must, because the snapshot has to reproduce
+ *  the same keys. */
+export function dirtyFaceFiles(root = REPO_ROOT) {
+    const git = (...args) => {
+        try {
+            return execFileSyncQuiet(root, ['git', ...args]);
+        } catch {
+            return null;
+        }
+    };
+    if (git('rev-parse', '--is-inside-work-tree') === null) return [];
+    const porcelain = git('status', '--porcelain', '--', ...IDENTITY_FACE);
+    if (porcelain === null) return [];
+    return porcelain.split('\n').map(l => l.slice(3).trim()).filter(Boolean);
+}
+
+function execFileSyncQuiet(root, args) {
+    try {
+        return execFileSync(args[0], args.slice(1), { cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
+    } catch {
+        return null;
+    }
+}
+
+// --- CLI: `node scripts/identity.mjs [--print|--json|--check-clean] ---------
+if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
+    const args = process.argv.slice(2);
+    const violations = identityFaceViolations(REPO_ROOT);
+    if (violations.length) {
+        console.error(violations.join('\n'));
+        process.exit(1);
+    }
+    if (args.includes('--check-clean')) {
+        const dirty = dirtyFaceFiles(REPO_ROOT);
+        if (dirty.length) {
+            console.error(`[identity] refusing to mint an identity from a dirty tree — commit or stash these first:\n  ${dirty.join('\n  ')}`);
+            process.exit(1);
+        }
+    }
+    const id = deriveIdentity(REPO_ROOT);
+    if (args.includes('--json')) {
+        console.log(JSON.stringify(id, null, 2));
+    } else {
+        for (const key of IDENTITY_KEYS) console.log(`${key.padEnd(9)} ${id[key]}`);
+        console.log(`identityVersion ${id.identityVersion}`);
+    }
+}

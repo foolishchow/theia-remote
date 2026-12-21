@@ -1,0 +1,94 @@
+name: CI
+
+# 一致性探针 = 代码改动的绿线(AGENTS.md「代码改动绿线」):受影响探针全绿才可提交。
+# CI 入口 = make(编排)+ npm scripts(跨平台构建单元)。
+#
+# 两个 job:
+#   repo-checks — 不需要构建:公开快照的洁净度(scripts/make-snapshot.mjs --check)
+#                 + 发布流水线的形状(scripts/check-release-graph.mjs)。PR 里混进
+#                 一个内部标识符或改坏发布图,在这里就红,不必等一个 tag。
+#   probe-linux — linux 上 build + web 探针(33 gate)+ backend 探针(7 gate)。
+#
+# electron 探针(60 gate)需桌面环境:Linux 上要 xvfb + gtk 依赖栈,尚无一次真跑
+# 记录(见 TODO)。在拿到那次真跑之前不放进阻塞面 —— 放进来只会得到一条没人看过
+# 的红线,那不是门,那是噪音。
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  repo-checks:
+    name: public surface + release graph
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Use Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      # 只为一个纯 JS 依赖(yaml);--ignore-scripts 跳过 native 编译,秒级
+      - name: Install dependencies (scripts only)
+        run: npm ci --ignore-scripts
+
+      - name: Public snapshot is clean (no internal identifiers)
+        run: node scripts/make-snapshot.mjs --check
+
+      - name: Release pipeline shape
+        run: node scripts/check-release-graph.mjs
+
+      # 模型门(此前只在本地 `make check-repo` 里跑):契约面双向 + 退役名清单对账。
+      # 两条都是纯 JS、秒级,没有理由不进 CI —— 不进 CI 的门只会被本机记得。
+      - name: Contract surfaces (no bare names out, no uncovered names in)
+        run: node scripts/check-contract.mjs
+
+      - name: Retired-name inventory agrees with the tree
+        run: node scripts/check-inventory.mjs
+
+  probe-linux:
+    name: build + probes (linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Use Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24 # root engines: >=24(Theia 1.78 的构建门槛)
+
+      - name: Install dependencies
+        run: make install
+
+      # plugins 已入 install 层(gitignored,每次 run 须下载)——探针纪律
+      # (AGENTS.md):packages/theia/plugins 须全量,缺失时 boot 时序变化 →
+      # UI 相探针 FAIL(非 product 回归)。放在 build 前。
+      - name: Build artifact pair + demos
+        run: make all
+
+      # web 探针:puppeteer 自带 Chrome(npm ci 已下),探针自起 backend。
+      # 杀壳后孤儿 backend 复核由探针内部处理。
+      - name: Probe web demo (33 gate)
+        run: make test-web
+
+      - name: Probe backend contract (7 gate)
+        run: make test-backend
+
+      # 安装器是发布资产,所以它必须在这里被**跑**过,而不是被读过。
+      # dash 是 Debian 的 sh:`curl | sh` 落在它身上,语法门因此单列。
+      - name: Installer contract (33 gate)
+        run: |
+          dash -n install.sh
+          make check-install
+
+  # 未启用(见文首):electron 探针需桌面环境(xvfb + libgtk-3 + libnss3 + libasound2),
+  # gpui 探针需 Rust 工具链 + libwebkit2gtk-4.1-dev。二者各自独立 job:
+  #   - name: Probe electron demo (60 gate)
+  #     run: |
+  #       sudo apt-get install -y xvfb libgtk-3-0 libnss3 libasound2t64
+  #       xvfb-run -a make test-electron

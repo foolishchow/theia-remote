@@ -1,0 +1,47 @@
+{
+  "name": "theia-remote",
+  "version": "0.0.3",
+  "license": "MIT",
+  "private": true,
+  "description": "theia-remote capability line: Theia separated frontend/backend deploy, transport protocol reference implementation and consistency probes",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/foolishchow/theia-remote"
+  },
+  "engines": {
+    "node": ">=24",
+    "npm": ">=8"
+  },
+  "workspaces": [
+    "packages/theia",
+    "packages/electron",
+    "packages/launcher"
+  ],
+  "scripts": {
+    "postinstall": "patch-package",
+    "build": "npm --prefix packages/theia run build",
+    "verify": "make test"
+  },
+  "devDependencies": {
+    "@theia/cli": "1.78.0",
+    "typescript": "~6.0.3",
+    "eslint": "^8.57.0",
+    "patch-package": "^8.0.1",
+    "puppeteer-core": "25.1.0"
+  },
+  "overrides": {
+    "node-pty": "1.2.0-beta.12"
+  },
+  "allowScripts": {
+    "node-pty@1.2.0-beta.12": true,
+    "@theia/ffmpeg@1.78.0": true,
+    "puppeteer@25.17.0": false,
+    "esbuild@0.28.2": true,
+    "@parcel/watcher@2.6.0": true,
+    "drivelist@12.0.2": true,
+    "keytar@7.9.0": true,
+    "msgpackr-extract@3.0.7": true,
+    "fsevents@2.3.3": true,
+    "electron@36.9.5": true
+  }
+}

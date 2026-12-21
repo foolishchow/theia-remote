@@ -1,0 +1,24 @@
+{
+  "name": "theia-remote-access",
+  "version": "0.0.3",
+  "license": "MIT",
+  "private": true,
+  "description": "theia-remote access — TWO dimensions in one package (browser half: transport/ + host/): (1) SEPARATION MECHANISM, unconditional assembly, judgment lives at the edge (§9) — backend module = judgment slot left vacant (unbind of Theia's stock WS validators, topology enablement) + frontend ConnectionSource (carries the __from__ route signal, nothing else); (2) HOST EXPERIENCE, declarative via __theiaHostCapabilities, undeclared = stock (§10) — host context-menu renderer + host menu bar (the app menu pushed to the host) + host window service (new-window requests degrade to in-place reloads on single-window / window-denying hosts) + host appearance (host-declared theme/font as session-scope preferences) + host window drag (the workbench's own title strip drags a frameless host window) + artifact layout: the Explorer is a ViewContainer and carries the outline as its third section (stock docks it in the right panel); the frameless top strip carries a centred title read from the artifact's own WindowTitleService",
+  "main": "src/node/backend-module.ts",
+  "dependencies": {
+    "@theia/core": "1.78.0",
+    "@theia/navigator": "1.78.0",
+    "@theia/outline-view": "1.78.0"
+  },
+  "theiaExtensions": [
+    {
+      "backend": "src/node/backend-module"
+    },
+    {
+      "frontendPreload": "src/browser/transport/connection-source-module"
+    },
+    {
+      "frontend": "src/browser/host/host-adaptation-module"
+    }
+  ]
+}

@@ -1,0 +1,93 @@
+{
+  "schemaVersion": 4,
+  "pair": {
+    "identityVersion": 1,
+    "deps": "b1-7511d57331f7",
+    "ecore": "b1-afe304989772",
+    "edgecore": "b1-ac731d457cde",
+    "code": "b1-570387d563fb"
+  },
+  "frontend": {
+    "tar": "frontend.tgz",
+    "sha256": "sha256:97408c25df18540bfafea79dc46d6e041083395a0a25b3aafb98a38900565b17",
+    "entry": "frontend/index.html"
+  },
+  "launcher": {
+    "entry": "bin/theia-remote-server",
+    "sha256": "sha256:40158a71e9c2e3a13cf4ca0e3e32ec22f6321c118911bcf9b0ec7b88d08324ac",
+    "runtime": {
+      "node": 24
+    },
+    "launch": {
+      "argv": [],
+      "flags": {
+        "--workspace": "<workspace>",
+        "--port": "<port>",
+        "--hostname": "<host>",
+        "--data-dir": "<dataDir>"
+      },
+      "defaults": {
+        "--port": 3000,
+        "--hostname": "127.0.0.1"
+      }
+    },
+    "envRequired": []
+  },
+  "backends": [
+    {
+      "platform": "darwin",
+      "arch": "arm64",
+      "tar": "theia-remote-server-b1-570387d563fb-darwin-arm64.tar.gz",
+      "sha256": "sha256:14f90a8b6c3f72676d58e6f6726ddf6ecaca9dbaca2a95def29ef67848e49085",
+      "entry": "lib/backend/main.js",
+      "runtime": {
+        "node": 24
+      },
+      "envRequired": []
+    },
+    {
+      "platform": "darwin",
+      "arch": "x64",
+      "tar": "theia-remote-server-b1-570387d563fb-darwin-x64.tar.gz",
+      "sha256": "sha256:ca4965246412600d685de364350e77ec1c85fa16dde0438dd1838955e806dd36",
+      "entry": "lib/backend/main.js",
+      "runtime": {
+        "node": 24
+      },
+      "envRequired": []
+    },
+    {
+      "platform": "linux",
+      "arch": "arm64",
+      "tar": "theia-remote-server-b1-570387d563fb-linux-arm64.tar.gz",
+      "sha256": "sha256:a3312b0315e06251fd33bc1646d0fd311b4208f5dabde840a9f16d28ee4af6eb",
+      "entry": "lib/backend/main.js",
+      "runtime": {
+        "node": 24
+      },
+      "envRequired": []
+    },
+    {
+      "platform": "linux",
+      "arch": "x64",
+      "tar": "theia-remote-server-b1-570387d563fb-linux-x64.tar.gz",
+      "sha256": "sha256:30560fef66a775faf32a54eb3a9130339bd2d1bb231b223ec8e5eca76887332d",
+      "entry": "lib/backend/main.js",
+      "runtime": {
+        "node": 24
+      },
+      "envRequired": []
+    },
+    {
+      "platform": "win32",
+      "arch": "x64",
+      "tar": "theia-remote-server-b1-570387d563fb-win32-x64.tar.gz",
+      "sha256": "sha256:4bfec9d6e5be47d1c8b164941f3a144e164e6bbb7b392ccc793416140b161286",
+      "entry": "lib/backend/main.js",
+      "runtime": {
+        "node": 24
+      },
+      "envRequired": []
+    }
+  ]
+}

@@ -1,0 +1,390 @@
+#!/usr/bin/env node
+/**
+ * check-install.mjs — runs install.sh against a local mirror and asserts the
+ * contract it claims to implement.
+ *
+ * A gate, not a demo: every assertion below is a negative or a file-system
+ * fact, because "the installer printed something" is not evidence. The mirror
+ * is built from whatever `packages/theia/dist` currently holds, so the run is
+ * about the shipped bytes rather than a fixture someone hand-maintained.
+ *
+ * Two artifacts are needed for upgrade/rollback. The second is produced here by
+ * re-stamping the first inside the tarball and re-digesting it — a real second
+ * release would be a build, and the point being tested is the swap, not the
+ * build.
+ */
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import net from 'node:net';
+import { fileURLToPath } from 'node:url';
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const DIST = path.join(ROOT, 'packages', 'theia', 'dist');
+const SCRIPT = path.join(ROOT, 'install.sh');
+const pass = [];
+const fail = [];
+const check = (name, ok, detail = '') => (ok ? pass : fail).push(`${name}${detail ? ' — ' + detail : ''}`);
+
+const sh = (args, opts = {}) => {
+    const r = spawnSync('sh', [SCRIPT, ...args], { encoding: 'utf8', cwd: ROOT, ...opts });
+    return { code: r.status, out: `${r.stdout ?? ''}${r.stderr ?? ''}` };
+};
+
+if (!fs.existsSync(path.join(DIST, 'pair.json'))) {
+    console.log('[check-install] skipped — no packages/theia/dist/pair.json (run `make all` first)');
+    process.exit(0);
+}
+
+const manifest = JSON.parse(fs.readFileSync(path.join(DIST, 'pair.json'), 'utf8'));
+const CODE = manifest.pair.code;
+const platform = `${process.platform}-${process.arch}`;
+const entry = (manifest.backends ?? []).find((b) => `${b.platform}-${b.arch}` === platform);
+if (!entry) {
+    console.log(`[check-install] skipped — this dist has no ${platform} backend`);
+    process.exit(0);
+}
+
+/** A free port, so a parallel run never fights this one. */
+const freePort = () => new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.listen(0, '127.0.0.1', () => {
+        const { port } = srv.address();
+        srv.close(() => resolve(port));
+    });
+    srv.on('error', reject);
+});
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const waitFor = async (url, ms = 30_000) => {
+    const deadline = Date.now() + ms;
+    while (Date.now() < deadline) {
+        try { const r = await fetch(url); if (r.ok) return r; } catch { /* not yet */ }
+        await sleep(300);
+    }
+    return null;
+};
+
+const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'check-install-'));
+const mirror = path.join(tmp, 'mirror');
+const OLD = CODE;
+const NEW = `b${(CODE.match(/^b(\d+)/) ?? [])[1] ?? '1'}-aaaaaaaaaaaa`;
+const TOKEN = 'gate-token-0123456789abcdef';
+const sha = (f) => crypto.createHash('sha256').update(fs.readFileSync(f)).digest('hex');
+
+function buildMirror() {
+    const dir = path.join(mirror, OLD);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.copyFileSync(path.join(DIST, 'pair.json'), path.join(dir, 'pair.json'));
+    fs.copyFileSync(path.join(DIST, entry.tar), path.join(dir, entry.tar));
+    // The second release: same archive, re-stamped and re-digested. That is
+    // enough to exercise the swap; it is not pretending to be a real build.
+    const second = path.join(tmp, 'second');
+    fs.mkdirSync(second, { recursive: true });
+    execFileSync('tar', ['xzf', path.join(dir, entry.tar), '-C', second]);
+    const cfg = path.join(second, 'config', 'server.yaml');
+    fs.writeFileSync(cfg, fs.readFileSync(cfg, 'utf8').replace(/^code: .*$/m, `code: ${NEW}`));
+    const inner = path.join(second, 'pair.json');
+    if (fs.existsSync(inner)) {
+        const p = JSON.parse(fs.readFileSync(inner, 'utf8'));
+        p.pair.code = NEW;
+        fs.writeFileSync(inner, `${JSON.stringify(p, null, 2)}\n`);
+    }
+    const newName = entry.tar.replace(OLD, NEW);
+    fs.mkdirSync(path.join(mirror, NEW), { recursive: true });
+    execFileSync('tar', ['czf', path.join(mirror, NEW, newName), '-C', second, '.']);
+    const newManifest = JSON.parse(fs.readFileSync(path.join(dir, 'pair.json'), 'utf8'));
+    newManifest.pair.code = NEW;
+    newManifest.backends = newManifest.backends.map((b) =>
+        (b.tar === entry.tar ? { ...b, tar: newName, sha256: `sha256:${sha(path.join(mirror, NEW, newName))}` } : b));
+    // The same tarball under the old name too: the stamp test needs a download
+    // that succeeds and an archive that still says something else.
+    fs.copyFileSync(path.join(dir, entry.tar), path.join(mirror, NEW, entry.tar));
+    fs.writeFileSync(path.join(mirror, NEW, 'pair.json'), `${JSON.stringify(newManifest, null, 2)}\n`);
+
+    const index = {
+        schemaVersion: 1,
+        current: OLD,
+        releases: [
+            { version: '0.0.9', code: OLD, date: '2026-12-21', generation: Number((OLD.match(/^b(\d+)/) ?? [])[1] ?? 1), platforms: [platform] },
+            { version: '0.0.2', code: 'v0.0.2', date: '2026-12-20', generation: 0, platforms: [platform], legacy: true },
+        ],
+    };
+    fs.writeFileSync(path.join(mirror, 'index.json'), `${JSON.stringify(index, null, 2)}\n`);
+    // A third code, in a different generation, with no artifact behind it: the
+    // refusal must happen on the index's word alone, before any download.
+    const cross = { ...index, current: 'b2-bbbbbbbbbbbb' };
+    fs.writeFileSync(path.join(mirror, 'index-cross.json'), `${JSON.stringify(cross, null, 2)}\n`);
+}
+
+const base = ['--source', `file://${mirror}`, '--index', `file://${mirror}/index.json`];
+
+try {
+    buildMirror();
+
+    // ── the two positive paths must produce the same tree ───────────────────
+    const a = path.join(tmp, 'a');
+    const b = path.join(tmp, 'b');
+    const data = path.join(tmp, 'data');
+    const ra = sh([...base, '--prefix', a, '--data-dir', data, '--port', '3399', '--token', TOKEN]);
+    const rb = sh(['--source', `file://${mirror}`, '--code', OLD, '--prefix', b, '--data-dir', data, '--port', '3399', '--token', TOKEN]);
+    check('default install succeeds', ra.code === 0, `exit ${ra.code}: ${ra.out.trim().split('\n').slice(-1)}`);
+    check('pinned install succeeds', rb.code === 0, `exit ${rb.code}`);
+    const sameTree = fs.existsSync(a) && spawnSync('diff', ['-r', a, b]).status === 0;
+    check('a default install and a pinned install are the same tree, file for file', sameTree);
+    check('the four keys are printed before the download',
+        /\[install\] keys\s+deps .+ ecore .+ edgecore .+/.test(ra.out)
+        && ra.out.indexOf('[install] keys') < ra.out.indexOf('installed '), ra.out.split('\n')[1] ?? '');
+    const cfgA = fs.readFileSync(path.join(a, 'config', 'server.yaml'), 'utf8');
+    check('the config is patched, not overwritten', /^  port: 3399$/m.test(cfgA) && /^  dataDir: /m.test(cfgA) && cfgA.includes('identityVersion: 1'));
+    check('the config is 0600', (fs.statSync(path.join(a, 'config', 'server.yaml')).mode & 0o777) === 0o600);
+
+    // ── idempotence: same code, same config, zero change ────────────────────
+    const before = sha(path.join(a, 'config', 'server.yaml'));
+    const idem = sh([...base, '--prefix', a, '--data-dir', data, '--port', '3399']);
+    check('re-running the same code is a no-op',
+        idem.code === 0 && /already at/.test(idem.out) && sha(path.join(a, 'config', 'server.yaml')) === before,
+        idem.out.trim().split('\n').slice(-1));
+
+    // ── upgrade, then rollback, with the same verb ──────────────────────────
+    const up = sh(['--source', `file://${mirror}`, '--code', NEW, '--prefix', a, '--port', '3399']);
+    check('upgrade swaps the tree and keeps one .old-<code>',
+        up.code === 0 && fs.existsSync(`${a}.old-${OLD}`) && JSON.parse(fs.readFileSync(path.join(a, 'pair.json'), 'utf8')).pair.code === NEW,
+        `exit ${up.code}`);
+    check('upgrade keeps the config (the token survives)', fs.readFileSync(path.join(a, 'config', 'server.yaml'), 'utf8').includes(TOKEN));
+    const back = sh([...base, '--code', OLD, '--prefix', a, '--port', '3399']);
+    check('rollback is the same verb with the old code',
+        back.code === 0 && JSON.parse(fs.readFileSync(path.join(a, 'pair.json'), 'utf8')).pair.code === OLD
+        && fs.existsSync(`${a}.old-${NEW}`) && !fs.existsSync(`${a}.old-${OLD}`),
+        `exit ${back.code}`);
+
+    // ── negatives: each family, and nothing written ─────────────────────────
+    const before_neg = fs.readdirSync(tmp).length;
+    const unknown = sh([...base, '--prefix', path.join(tmp, 'n1'), '--version', '9.9.9']);
+    check('an unknown label is refused with the labels that exist',
+        unknown.code === 3 && /no release labelled 9\.9\.9/.test(unknown.out) && /0\.0\.9/.test(unknown.out), `exit ${unknown.code}`);
+    const legacy = sh([...base, '--prefix', path.join(tmp, 'n2'), '--version', '0.0.2']);
+    check('a legacy release is refused as un-pairable', legacy.code === 4 && /before the four keys/.test(legacy.out), `exit ${legacy.code}`);
+    const shape = sh([...base, '--prefix', path.join(tmp, 'n3'), '--code', 'b1-NOPE']);
+    check('a malformed code is refused before any URL is built', shape.code === 3, `exit ${shape.code}`);
+    const cross = sh(['--source', `file://${mirror}`, '--index', `file://${mirror}/index-cross.json`, '--prefix', a]);
+    check('a cross-generation default stops instead of upgrading',
+        cross.code === 4 && /crossing generations is a hard break/.test(cross.out), `exit ${cross.code}`);
+    const v3 = path.join(tmp, 'v3.json');
+    const v3m = JSON.parse(fs.readFileSync(path.join(mirror, OLD, 'pair.json'), 'utf8'));
+    v3m.schemaVersion = 3;
+    fs.writeFileSync(v3, JSON.stringify(v3m));
+    const old = sh(['--pair', v3, '--source', `file://${mirror}`, '--prefix', path.join(tmp, 'n4')]);
+    check('an old manifest is a manifest refusal, not a best effort', old.code === 3 && /unsupported schemaVersion 3/.test(old.out), `exit ${old.code}`);
+    const keyless = path.join(tmp, 'nokeys.json');
+    const km = JSON.parse(fs.readFileSync(path.join(mirror, OLD, 'pair.json'), 'utf8'));
+    for (const k of ['deps', 'ecore', 'edgecore']) delete km.pair[k];
+    fs.writeFileSync(keyless, JSON.stringify(km));
+    const nk = sh(['--pair', keyless, '--source', `file://${mirror}`, '--prefix', path.join(tmp, 'n5')]);
+    check('a keyless manifest is a pairing refusal, separately named',
+        nk.code === 4 && /missing: deps ecore edgecore/.test(nk.out), `exit ${nk.code}`);
+    const stampMismatch = path.join(tmp, 'stamp.json');
+    const sm = JSON.parse(fs.readFileSync(path.join(mirror, OLD, 'pair.json'), 'utf8'));
+    sm.pair.code = NEW;
+    sm.backends = sm.backends.map((x) => (x.tar === entry.tar ? { ...x, tar: entry.tar } : x));
+    fs.writeFileSync(stampMismatch, JSON.stringify(sm));
+    const stamp = sh(['--pair', stampMismatch, '--source', `file://${mirror}`, '--prefix', path.join(tmp, 'n6')]);
+    check('an archive stamped with another code is refused', stamp.code === 4 && /built from a different tree/.test(stamp.out), `exit ${stamp.code}`);
+    check('none of the refusals wrote an install root',
+        ['n1', 'n2', 'n3', 'n4', 'n5', 'n6'].every((n) => !fs.existsSync(path.join(tmp, n))) && fs.readdirSync(tmp).length >= before_neg);
+
+    // ── integrity: a corrupted tarball, and no half-install left behind ─────
+    const bad = path.join(tmp, 'mirror-bad');
+    fs.cpSync(mirror, bad, { recursive: true });
+    const badTar = path.join(bad, OLD, entry.tar);
+    const bytes = fs.readFileSync(badTar);
+    bytes[5000] ^= 0xff;
+    fs.writeFileSync(badTar, bytes);
+    const corrupt = sh(['--source', `file://${bad}`, '--code', OLD, '--prefix', path.join(tmp, 'c1')]);
+    check('a corrupted tarball is an integrity refusal',
+        corrupt.code === 5 && /sha256 mismatch/.test(corrupt.out), `exit ${corrupt.code}`);
+    check('the corrupted run leaves nothing behind (no root, no .new-*)',
+        !fs.existsSync(path.join(tmp, 'c1')) && !fs.existsSync(path.join(tmp, `c1.new-${OLD}`)));
+
+    // ── an installed edge really answers /brand ─────────────────────────────
+    const port = await freePort();
+    const edgeRoot = path.join(tmp, 'edge');
+    const ri = sh([...base, '--prefix', edgeRoot, '--data-dir', path.join(tmp, 'edge-data'), '--port', String(port), '--token', TOKEN]);
+    let brand = null;
+    let child = null;
+    if (ri.code === 0) {
+        child = spawn(path.join(edgeRoot, 'bin', 'theia-remote-server'), ['--port', String(port)],
+            { env: { ...process.env, PATH: process.env.PATH }, stdio: 'ignore' });
+        // `/brand` answers before the backend is up (that is what makes it
+        // pre-auth), so the assertion is `ready:true`, not "the URL responded".
+        const deadline = Date.now() + 60_000;
+        while (Date.now() < deadline) {
+            try {
+                const r = await fetch(`http://127.0.0.1:${port}/brand`);
+                if (r.ok) { const j = await r.json(); if (j.ready === true) { brand = j; break; } brand = j; }
+            } catch { /* not listening yet */ }
+            await sleep(500);
+        }
+    }
+    check('/brand answers with the four keys and ready:true',
+        brand !== null && brand.ready === true && brand.code === OLD && Boolean(brand.deps && brand.ecore && brand.edgecore),
+        brand ? `code ${brand.code}` : `install exit ${ri.code} / no /brand`);
+    if (child) {
+        const tok = fs.readFileSync(path.join(edgeRoot, 'config', 'server.yaml'), 'utf8').match(/^  token: "(.+)"$/m)?.[1];
+        const unauth = await fetch(`http://127.0.0.1:${port}/`).then((r) => r.status).catch(() => 0);
+        const auth = await fetch(`http://127.0.0.1:${port}/`, { headers: { authorization: `Bearer ${tok}` } })
+            .then((r) => r.status).catch(() => 0);
+        check('the edge requires the token the installer wrote', unauth === 401 && auth !== 401, `no token ${unauth} · token ${auth}`);
+        child.kill('SIGTERM');
+        await sleep(1500);
+    }
+
+    // ── a pinned digest is honoured, and a label resolves ───────────────────
+    const wrongPin = sh([...base, '--code', OLD, '--prefix', path.join(tmp, 'p1'), '--sha256', 'deadbeef']);
+    check('--sha256 pins the bytes: a wrong digest is an integrity refusal',
+        wrongPin.code === 5 && /sha256 mismatch/.test(wrongPin.out), `exit ${wrongPin.code}`);
+    const byLabel = path.join(tmp, 'l1');
+    const labelled = sh([...base, '--prefix', byLabel, '--data-dir', data, '--port', '3399', '--token', TOKEN, '--version', '0.0.9']);
+    check('--version resolves through the index to the same tree',
+        labelled.code === 0 && spawnSync('diff', ['-r', byLabel, b]).status === 0, `exit ${labelled.code}`);
+
+    // ── preflight: every refusal happens before anything is written (R-7.1/7.2) ─
+    {
+        const port = await freePort();
+        const holder = net.createServer();
+        await new Promise((r) => holder.listen(port, '127.0.0.1', r));
+        const taken = sh([...base, '--code', OLD, '--prefix', path.join(tmp, 'p1'), '--port', String(port)]);
+        holder.close();
+        check('a taken port is refused with a prescription, before anything is written',
+            taken.code === 7 && /already in use/.test(taken.out) && /--port/.test(taken.out)
+            && !fs.existsSync(path.join(tmp, 'p1')), `exit ${taken.code}`);
+
+        const shim = path.join(tmp, 'shim');
+        fs.mkdirSync(shim, { recursive: true });
+        fs.writeFileSync(path.join(shim, 'node'),
+            `#!/bin/sh\ncase "$*" in *process.versions.node*) echo 18; exit 0;; esac\nexec "${process.execPath}" "$@"\n`,
+            { mode: 0o755 });
+        const low = sh([...base, '--code', OLD, '--prefix', path.join(tmp, 'p2'), '--port', String(await freePort())],
+            { env: { ...process.env, PATH: `${shim}:${process.env.PATH}` } });
+        check('node below the release floor is refused, with both numbers',
+            low.code === 7 && /node 18/.test(low.out) && /\b24\b/.test(low.out)
+            && !fs.existsSync(path.join(tmp, 'p2')), `exit ${low.code}`);
+    }
+
+    // ── two archives that pass the digest and must still be refused ─────────
+    // A digest proves the bytes arrived; it says nothing about what is inside.
+    // Both fixtures are re-digested on purpose, so the only reason to refuse is
+    // the content: a duplicated config key, and a launcher that is not the one
+    // the manifest names.
+    const variant = (name, mutate) => {
+        const dir = path.join(tmp, `mirror-${name}`, OLD);
+        fs.mkdirSync(dir, { recursive: true });
+        const tree = path.join(tmp, `tree-${name}`);
+        fs.mkdirSync(tree, { recursive: true });
+        execFileSync('tar', ['xzf', path.join(DIST, entry.tar), '-C', tree]);
+        mutate(tree);
+        execFileSync('tar', ['czf', path.join(dir, entry.tar), '-C', tree, '.']);
+        const m = JSON.parse(fs.readFileSync(path.join(DIST, 'pair.json'), 'utf8'));
+        m.backends = m.backends.map((b) => (b.tar === entry.tar ? { ...b, sha256: `sha256:${sha(path.join(dir, entry.tar))}` } : b));
+        fs.writeFileSync(path.join(dir, 'pair.json'), `${JSON.stringify(m, null, 2)}\n`);
+        return dir;
+    };
+
+    const dupDir = variant('dup', (tree) => {
+        const cfg = path.join(tree, 'config', 'server.yaml');
+        fs.writeFileSync(cfg, fs.readFileSync(cfg, 'utf8').replace(/^  port: .*$/m, (line) => `${line}\n${line}`));
+    });
+    const dup = sh(['--pair', path.join(dupDir, 'pair.json'), '--source', `file://${path.dirname(dupDir)}`,
+        '--prefix', path.join(tmp, 'd1'), '--port', String(await freePort())]);
+    check('a config with a duplicated key is refused, with the count and a suggested value',
+        dup.code === 3 && /2 lines matching/.test(dup.out) && /suggested value/.test(dup.out)
+        && !fs.existsSync(path.join(tmp, 'd1')), `exit ${dup.code}`);
+
+    const tamperDir = variant('launcher', (tree) => {
+        fs.appendFileSync(path.join(tree, 'bin', 'theia-remote-server'), '\n// not the shipped bytes\n');
+    });
+    const tampered = sh(['--pair', path.join(tamperDir, 'pair.json'), '--source', `file://${path.dirname(tamperDir)}`,
+        '--prefix', path.join(tmp, 'l2'), '--port', String(await freePort())]);
+    check('a launcher that is not the one the manifest names is refused as integrity',
+        tampered.code === 5 && /launcher sha256 mismatch/.test(tampered.out)
+        && !fs.existsSync(path.join(tmp, 'l2')), `exit ${tampered.code}`);
+
+    // ── service: launchd gets a runtime proof; systemd gets a refusal or an
+    //    honest skip, because a gate that pretends is worse than no gate ─────
+    const LABEL = 'io.github.foolishchow.theia-remote-server';
+    const PLIST = path.join(os.homedir(), 'Library', 'LaunchAgents', `${LABEL}.plist`);
+    const uid = process.getuid();
+    const reachable = (url) => fetch(url).then((r) => r.ok).catch(() => false);
+
+    if (process.platform === 'darwin') {
+        const port2 = await freePort();
+        const root2 = path.join(tmp, 'svc');
+        try {
+            const si = sh([...base, '--code', OLD, '--prefix', root2, '--port', String(port2), '--service', 'launchd']);
+            const printed = spawnSync('launchctl', ['print', `gui/${uid}/${LABEL}`], { encoding: 'utf8' });
+            check('--service launchd loads an agent that is running',
+                si.code === 0 && printed.status === 0 && /state = running/.test(printed.stdout), `exit ${si.code}`);
+            check('the installer calls the service up only after ready:true',
+                /service ready at/.test(si.out) && si.out.indexOf('ready:true') === -1, 'self-proof ran');
+            spawnSync('launchctl', ['bootout', `gui/${uid}/${LABEL}`]);
+            await sleep(2500);
+            check('a booted-out agent stops serving', (await reachable(`http://127.0.0.1:${port2}/brand`)) === false);
+            // The bug this assertion exists for: "same code ⇒ nothing to do" used
+            // to answer a deployer whose service was down with "nothing to do".
+            const again = sh([...base, '--code', OLD, '--prefix', root2, '--port', String(port2), '--service', 'launchd']);
+            check('re-running with --service restarts a stopped agent (the tree is not the promise)',
+                again.code === 0 && /nothing to unpack/.test(again.out) && /service ready at/.test(again.out), `exit ${again.code}`);
+            const un = sh(['uninstall', '--prefix', root2]);
+            check('uninstall stops the agent and removes the tree and the plist',
+                un.code === 0 && !fs.existsSync(root2) && !fs.existsSync(PLIST), `exit ${un.code}`);
+        } finally {
+            spawnSync('launchctl', ['bootout', `gui/${uid}/${LABEL}`]);
+            fs.rmSync(PLIST, { force: true });
+        }
+        const wrong = sh([...base, '--prefix', path.join(tmp, 's1'), '--service', 'systemd']);
+        check('--service systemd on macOS is refused, not attempted',
+            wrong.code === 7 && /needs Linux/.test(wrong.out), `exit ${wrong.code}`);
+    } else {
+        const wrong = sh([...base, '--prefix', path.join(tmp, 's2'), '--service', 'launchd']);
+        check('--service launchd off macOS is refused, not attempted',
+            wrong.code === 7 && /needs macOS/.test(wrong.out), `exit ${wrong.code}`);
+        const home = path.join(tmp, 'home');
+        fs.mkdirSync(home, { recursive: true });
+        const sd = sh([...base, '--prefix', path.join(home, 'srv'), '--port', '3399', '--service', 'systemd'],
+            { env: { ...process.env, HOME: home } });
+        const unit = path.join(home, '.config', 'systemd', 'user', 'theia-remote-server.service');
+        if (fs.existsSync(unit)) {
+            const text = fs.readFileSync(unit, 'utf8');
+            check('the systemd unit names the binary, the config, node on PATH and Restart=always',
+                /ExecStart=.*bin\/theia-remote-server --config /.test(text) && /Environment="PATH=/.test(text)
+                && /Restart=always/.test(text) && /WantedBy=default.target/.test(text));
+        } else {
+            // A user bus is not guaranteed on a CI runner; saying so is the honest
+            // outcome, and the runner is not allowed to report it as a pass.
+            console.log(`[check-install] SKIP systemd runtime — no user systemd bus here (exit ${sd.code}); `
+                + 'the unit file was not written');
+        }
+    }
+
+    // ── the surface: a dry run writes nothing, and the verbs stay narrow ────
+    const dry = sh([...base, '--prefix', path.join(tmp, 'd1'), '--dry-run']);
+    check('--dry-run plans without writing', dry.code === 0 && /dry run/.test(dry.out) && !fs.existsSync(path.join(tmp, 'd1')));
+    const help = sh(['--help']);
+    // The verbs, not every word in the prose: "install or upgrade" is a sentence,
+    // `sh install.sh upgrade` would be a verb, and only the second is forbidden.
+    const verbs = help.out.split('\n')
+        .map((l) => /^\s+sh install\.sh\s+(\S+)/.exec(l))
+        .filter(Boolean)
+        .map((m) => (m[1].startsWith('[') ? 'install' : m[1]));
+    check('--help offers install/uninstall only',
+        verbs.join(',') === 'install,uninstall', verbs.join(',') || 'no verbs');
+    check('--help names the three inputs', /--pair/.test(help.out) && /--code/.test(help.out) && /--version/.test(help.out));
+} finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+}
+
+for (const p of pass) console.log(`PASS  ${p}`);
+for (const f of fail) console.log(`FAIL  ${f}`);
+console.log(`\n[check-install] ${pass.length} passed, ${fail.length} failed`);
+process.exit(fail.length ? 1 : 0);

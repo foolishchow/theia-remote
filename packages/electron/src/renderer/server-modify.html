@@ -1,0 +1,236 @@
+<!doctype html>
+<!--
+  server-modify.html — the ServerModifyWindow (host chrome, not an artifact).
+
+  A SEPARATE BrowserWindow, not a state of the list document: add / edit /
+  remove one machine — opened as a CHILD of the LIST window (owner call,
+  2026-12-16: floats above it, dies with it, never an orphan dialog). The
+  machine list is 100% user-owned (no shipped defaults, no seeding) — its
+  whole management surface lives in this one window, and the list stays a
+  read-only switcher + entry point.
+
+  Same discipline as session.html: a local file (host chrome never rides the
+  artifact's origin), a document that NEVER NAVIGATES (every verb is one IPC
+  round trip), and inline errors above the actions (the user is standing
+  there — the file face skips bad entries loudly instead, same rules,
+  different register).
+
+  Layout (owner call, flex column + scroll): address = ONE `host:port` field
+  (the split is this page's UI concern — the IPC wire stays { host, port });
+  body = flex column — the FIELDS take the flexible, SCROLLABLE middle
+  (min-height: 0 + overflow-y: auto), the ACTION BUTTONS anchor the window's
+  bottom and can never be pushed off or clipped by long content.
+
+  Two modes, one document:
+    add  — empty fields, primary button "Add"
+    edit — prefilled from the machine being edited, primary button "Save",
+           plus a "Remove this server" action (the remove face lives here,
+           not on the list rows: destructive actions get distance from
+           the row you double-click to switch).
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>RemoteCode — machine</title>
+<style>
+    html, body { margin: 0; height: 100%; background: #1e1e1e; }
+    body {
+        box-sizing: border-box; padding: 14px 12px; overflow: hidden;
+        display: flex; flex-direction: column; gap: 8px;
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+        user-select: none; cursor: default;
+    }
+    .head { font-size: 11px; color: #8b8b8b; letter-spacing: .06em; padding: 0 2px; flex-shrink: 0; }
+    /* the fields take the flexible middle AND SCROLL when they overflow
+       (min-height: 0 is what lets a flex child actually shrink); the actions
+       anchor the bottom and are never pushed off by long content */
+    #fields {
+        flex: 1; display: flex; flex-direction: column; gap: 8px;
+        min-height: 0; overflow-y: auto; scrollbar-width: thin;
+    }
+    label { font-size: 10px; color: #8b8b8b; display: block; margin-bottom: 2px; }
+    input {
+        font: inherit; font-size: 12px; color: #cccccc; background: #1e1e1e;
+        border: 1px solid #3f3f46; border-radius: 3px; padding: 4px 6px; width: 100%;
+        box-sizing: border-box;
+    }
+    input:focus { outline: 1px solid #0e639c; }
+    .btn {
+        font: inherit; font-size: 12px; color: #cccccc; background: #2d2d2d;
+        border: 1px solid #3f3f46; border-radius: 4px; padding: 5px 12px; cursor: pointer;
+    }
+    .btn:hover { background: #37373d; }
+    .btn.primary { background: #0e639c; border-color: #1177bb; color: #ffffff; }
+    .btn.primary:disabled { opacity: .55; cursor: default; }
+    .btn.danger { background: #5a1d1d; border-color: #7a2f2f; color: #f2c8c8; }
+    .btn.danger:hover { background: #6d2424; }
+    #f-actions { display: flex; gap: 6px; flex-shrink: 0; }
+    #f-actions > * { flex: 1; }
+    #f-remove-row { flex-shrink: 0; }
+    #f-remove { width: 100%; }
+    .note { font-size: 11px; color: #8b8b8b; padding: 0 2px; white-space: pre-wrap; flex-shrink: 0; }
+    /* the edge's own four keys, read-only: monospace so two builds can be
+       compared by eye, and never editable — the edge is the only source. */
+    #identity { font: 11px ui-monospace, SFMono-Regular, Menlo, monospace; color: #9cdcfe; padding: 0 2px;
+                white-space: pre-wrap; flex-shrink: 0; user-select: text; }
+    .note.err { color: #f48771; }
+</style>
+</head>
+<body>
+<div class="head" id="f-title">SERVER</div>
+<div id="fields">
+    <div><label for="f-name">name (label, unique)</label><input id="f-name" autocomplete="off" spellcheck="false"></div>
+    <div><label for="f-endpoint">host:port</label><input id="f-endpoint" placeholder="127.0.0.1:3001" autocomplete="off" spellcheck="false"></div>
+    <div><label for="f-pathname">pathname (optional)</label><input id="f-pathname" placeholder="/rc/machine" autocomplete="off" spellcheck="false"></div>
+    <div><label for="f-token">token (optional)</label><input id="f-token" type="password" autocomplete="off"></div>
+    <!-- `workspace` is NOT a field by design: the shell never consumes it
+         (the deployer's business) — a field the host cannot honor must not
+         appear in a form that promises to persist what it shows. -->
+</div>
+<div id="identity" hidden></div>
+<div id="note" class="note" hidden></div>
+<div id="f-remove-row" hidden>
+    <button id="f-remove" class="btn danger">Remove this server</button>
+</div>
+<div id="f-actions">
+    <button id="f-cancel" class="btn">Cancel</button>
+    <button id="f-test" class="btn">Test</button>
+    <button id="f-save" class="btn primary">Add</button>
+</div>
+<script>
+    // The preload exposes exactly one object (contextBridge): ask what this
+    // window was opened for, submit / test / remove, close. All state lives
+    // in main — the page only renders the reply of the last verb.
+    const api = window.theiaForm;
+
+    const $ = (id) => document.getElementById(id);
+    const note = $('note');
+
+    const setNote = (text, isError) => {
+        note.textContent = text || '';
+        note.hidden = !text;
+        note.classList.toggle('err', Boolean(isError));
+    };
+
+    // The edge's four keys, read-only (R-7.1). One line per key, same words as
+    // the refusal's prescription lines — one vocabulary for one fact.
+    const identity = $('identity');
+    const setIdentity = (keys, detail) => {
+        if (!keys) {
+            // no keys, but something to say ("unreachable", "no ecore — an
+            // install tar from before the four keys"): show the reason, not silence
+            identity.textContent = detail ? '✗ ' + detail : '';
+            identity.hidden = !detail;
+            return;
+        }
+        identity.textContent = ['deps', 'ecore', 'edgecore', 'code']
+            .map(k => k.padEnd(9) + keys[k]).join('\n') + (detail ? '\n' + detail : '');
+        identity.hidden = false;
+    };
+
+    // host:port in ONE field (split on the LAST colon — the host part never
+    // contains one; the split is this page's concern, the wire stays { host,
+    // port }). Anything unparsable is an inline error, never a wire value.
+    const parseEndpoint = (v) => {
+        const i = v.lastIndexOf(':');
+        if (i < 0) { return null; }
+        const host = v.slice(0, i).trim();
+        const port = Number(v.slice(i + 1).trim());
+        if (!host || !Number.isInteger(port) || port <= 0 || port > 65535) { return null; }
+        return { host, port };
+    };
+
+    const formEntry = () => {
+        const ep = parseEndpoint($('f-endpoint').value);
+        return {
+            name: $('f-name').value.trim(),
+            host: ep ? ep.host : '',
+            port: ep ? ep.port : NaN,
+            pathname: $('f-pathname').value.trim(),
+            token: $('f-token').value,
+        };
+    };
+
+    $('f-cancel').addEventListener('click', () => api.close());
+
+    $('f-test').addEventListener('click', async () => {
+        // advice, never a gate: ✓ ready / ✗ ecore both sides / ✗ unreachable.
+        // Proves nothing about the token (/brand is pre-auth); never blocks Save.
+        const entry = formEntry();
+        if (!entry.host) {
+            setNote('host:port is required (e.g. 127.0.0.1:3001)', true);
+            return;
+        }
+        setNote('testing…');
+        try {
+            const reply = await api.test(entry);
+            // The prescription rides with the note (pre-wrap): both sides, which
+            // key differs, and the remedy — one string, so it stays copyable.
+            setNote([reply.detail, ...(reply.prescription || [])].join('\n'), !reply.ok);
+            setIdentity(reply.keys, '');
+        } catch (e) {
+            setNote('test failed: ' + (e && e.message ? e.message : String(e)), true);
+        }
+    });
+
+    $('f-save').addEventListener('click', async () => {
+        const entry = formEntry();
+        // client-side pre-check for the obviously-broken (empty name, no
+        // parsable host:port): the AUTHORITATIVE validation is main's (same
+        // rule set at the write boundary) — a bad entry never reaches the file.
+        if (!entry.name || !entry.host) {
+            setNote(!entry.name ? 'name is required' : 'host:port is required (e.g. 127.0.0.1:3001)', true);
+            return;
+        }
+        const save = $('f-save');
+        save.disabled = true;
+        try {
+            const reply = await api.submit(entry);
+            if (reply.error) {
+                setNote(reply.error, true);   // inline: Save blocked, file untouched, window stays open
+                return;
+            }
+            api.close();   // main already wrote + pushed the authoritative state
+        } catch (e) {
+            setNote('save failed: ' + (e && e.message ? e.message : String(e)), true);
+        } finally {
+            save.disabled = false;
+        }
+    });
+
+    $('f-remove').addEventListener('click', async () => {
+        setNote('');
+        try {
+            const reply = await api.remove();
+            if (reply.error) {
+                setNote(reply.error, true);
+                return;
+            }
+            api.close();
+        } catch (e) {
+            setNote('remove failed: ' + (e && e.message ? e.message : String(e)), true);
+        }
+    });
+
+    api.initial().then((ctx) => {
+        if (ctx.mode === 'edit') {
+            $('f-title').textContent = 'EDIT SERVER — ' + ctx.entry.name;
+            $('f-name').value = ctx.entry.name;
+            $('f-endpoint').value = ctx.entry.host + ':' + ctx.entry.port;
+            $('f-pathname').value = ctx.entry.pathname || '';
+            $('f-token').value = ctx.entry.token || '';
+            $('f-save').textContent = 'Save';
+            $('f-remove-row').hidden = false;   // remove is an edit-window action
+            // Read-only identity of THIS machine: one GET /brand, no writes.
+            // (R-7.1 — the same four keys the refusal prints, so the operator
+            // compares like with like.)
+            api.identity(ctx.entry).then(r => setIdentity(r.ok ? r.keys : null, r.ok ? r.detail : r.detail))
+                .catch(e => setIdentity(null, String(e && e.message ? e.message : e)));
+        } else {
+            $('f-title').textContent = 'ADD SERVER';
+        }
+        $('f-name').focus();
+    });
+</script>
+</body>
+</html>

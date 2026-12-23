@@ -1,0 +1,10 @@
+{
+  "name": "theia-remote-server",
+  "version": "0.1.0",
+  "extensionAllowedBadgeProviders": [
+    "https://badge.fury.io",
+    "https://img.shields.io",
+    "https://api.travis-ci.com",
+    "https://api.github.com"
+  ]
+}

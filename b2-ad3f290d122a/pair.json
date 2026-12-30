@@ -1,0 +1,92 @@
+{
+  "schemaVersion": 5,
+  "pair": {
+    "identityVersion": 2,
+    "deps": "b2-7511d57331f7",
+    "edgecore": "b2-746b174f0780",
+    "code": "b2-ad3f290d122a"
+  },
+  "frontend": {
+    "tar": "frontend.tgz",
+    "sha256": "sha256:e7dcdaf64f5a7fbdd36fdfb94e4586a7ebbcc961065759be7a6bf6fec138c38b",
+    "entry": "frontend/index.html"
+  },
+  "launcher": {
+    "entry": "bin/theia-remote-server",
+    "sha256": "sha256:2647636121c3e3baf98e3f0fe209f15061b9c07b4e0cdabca681884b1e3607f6",
+    "runtime": {
+      "node": 24
+    },
+    "launch": {
+      "argv": [],
+      "flags": {
+        "--workspace": "<workspace>",
+        "--port": "<port>",
+        "--hostname": "<host>",
+        "--data-dir": "<dataDir>"
+      },
+      "defaults": {
+        "--port": 3000,
+        "--hostname": "127.0.0.1"
+      }
+    },
+    "envRequired": []
+  },
+  "backends": [
+    {
+      "platform": "darwin",
+      "arch": "arm64",
+      "tar": "theia-remote-server-b2-ad3f290d122a-darwin-arm64.tar.gz",
+      "sha256": "sha256:8dbb68ba2961a5c304eb951004aa462ced8e01bc2bb3334440b6017668b71785",
+      "entry": "lib/backend/main.js",
+      "runtime": {
+        "node": 24
+      },
+      "envRequired": []
+    },
+    {
+      "platform": "darwin",
+      "arch": "x64",
+      "tar": "theia-remote-server-b2-ad3f290d122a-darwin-x64.tar.gz",
+      "sha256": "sha256:1484e3c8f9be89ca4b52aa7a5a03423edf618ce5e79fd1c3b1ce2fc19056dc8f",
+      "entry": "lib/backend/main.js",
+      "runtime": {
+        "node": 24
+      },
+      "envRequired": []
+    },
+    {
+      "platform": "linux",
+      "arch": "arm64",
+      "tar": "theia-remote-server-b2-ad3f290d122a-linux-arm64.tar.gz",
+      "sha256": "sha256:273b9fa32ab12af4f252dc3ef3a6a3b6799576c3946358615cff0b5bd76cb7a6",
+      "entry": "lib/backend/main.js",
+      "runtime": {
+        "node": 24
+      },
+      "envRequired": []
+    },
+    {
+      "platform": "linux",
+      "arch": "x64",
+      "tar": "theia-remote-server-b2-ad3f290d122a-linux-x64.tar.gz",
+      "sha256": "sha256:4f41f83351a791490171f6637f10adccf80ce4199c58374b2e1d8cdef992c3b7",
+      "entry": "lib/backend/main.js",
+      "runtime": {
+        "node": 24
+      },
+      "envRequired": []
+    },
+    {
+      "platform": "win32",
+      "arch": "x64",
+      "tar": "theia-remote-server-b2-ad3f290d122a-win32-x64.tar.gz",
+      "sha256": "sha256:4afdbb75d05d6b4383462bedf4f9a64f1eec46f905a2b49c00b25af15818c634",
+      "entry": "lib/backend/main.js",
+      "runtime": {
+        "node": 24
+      },
+      "envRequired": []
+    }
+  ]
+}

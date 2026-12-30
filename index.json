@@ -1,7 +1,20 @@
 {
   "schemaVersion": 1,
-  "current": "b1-744ac1aff3c2",
+  "current": "b2-ad3f290d122a",
   "releases": [
+    {
+      "version": "0.0.4",
+      "code": "b2-ad3f290d122a",
+      "date": "2026-12-30",
+      "generation": 2,
+      "platforms": [
+        "darwin-arm64",
+        "darwin-x64",
+        "linux-arm64",
+        "linux-x64",
+        "win32-x64"
+      ]
+    },
     {
       "version": "0.0.3",
       "code": "b1-744ac1aff3c2",

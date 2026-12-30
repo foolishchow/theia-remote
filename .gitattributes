@@ -1,0 +1,27 @@
+# 行尾是**产物字节**的一部分,不是编辑器偏好。
+#
+# esbuild 的 `.map` 把源码原文塞进 `sourcesContent`;源码里每个 CRLF 都让 map 变大,
+# 于是 frontend.tgz 变、buildId 变 —— 同一份提交在 Windows 上铸出另一份产物。
+# 2026-12-19 首发预演实测:win32 的 bundle.js.map 比 linux/mac 大 2286 字节,差的
+# 正是 packages/access/src/**.ts 那 13 个文件的行数(GitHub 的 Windows runner 默认
+# core.autocrlf=true,工作树被改写成 CRLF)。跨平台三元组校验当场拦下 —— 拦得对,
+# 因为公开的 win32 包会带着另一份 id。
+#
+# 判据:工作树一律 LF。谁想让某个文件保真,就在下面显式 `-text`。
+* text=auto eol=lf
+
+# 逐字节保真面(改写 = 内容被破坏,不是格式问题)
+patches/* -text
+*.patch -text
+package-lock.json text eol=lf
+*.png binary
+*.jpg binary
+*.gif binary
+*.webp binary
+*.ico binary
+*.icns binary
+*.dmg binary
+*.tgz binary
+*.gz binary
+*.node binary
+*.zip binary

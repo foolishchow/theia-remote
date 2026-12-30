@@ -1,0 +1,4 @@
+# The demo's full runtime footprint (created by src/host.mjs): per-machine
+# unpacked app copy + persistent config/workspace. rm -rf .unpacked = full
+# demo reset.
+.unpacked/

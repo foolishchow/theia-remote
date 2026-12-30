@@ -1,0 +1,102 @@
+# 索引分支:回答"默认是哪一版"的那一个文件(edge-install R-10)。
+#
+# 为什么是单独一个 workflow,而不是 publish job 里的三步:draft **不在**发布面上,
+# 索引不得点名它(R-10.3),而"把 draft 转正式"是人的动作 —— 那一跑早就结束了。
+# 于是三个入口、一个写者:
+#
+#   workflow_call      release.yml 在它刚发的 release 已是正式时调用;
+#   release: published 人把 draft 转正式时触发(GITHUB_TOKEN 建的 release 不触发,
+#                      人建/人改的会触发 —— 这正是我们要的那一半);
+#   workflow_dispatch  两条都错过时的手动补跑。
+#
+# 三条路径跑同一套步骤、读同一个发布面,所以索引只能是发布面的函数,每一跑都幂等
+# ("没有变化"是正常结局,不是失败)。
+name: Index
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+  workflow_call:
+
+# 索引分支只有一个写者:两个并发跑会把各自的提交叠在一起,后推的赢。
+concurrency:
+  group: index-branch
+  cancel-in-progress: false
+
+jobs:
+  index:
+    name: index the release face
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      # 索引是**派生**的:从发布面读出来,不手写(R-10.1)。`gh api` 从环境变量取
+      # 令牌,而 action 的上下文不会被 shell 继承 —— 缺这一行,步骤会在 release
+      # 已经挂好之后才报 "set the GH_TOKEN environment variable"(2026-12-21 实测)。
+      - name: Write the index
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # 版本号是标签,不是判据:title 里的 vX.Y.Z 必须与 package.json 同源(R-11.3),
+          # 所以期望值也从 package.json 读,不在这里复述一遍。
+          V=$(node -p "require('./package.json').version")
+          node scripts/write-index.mjs --out index-out --expect-version "$V"
+
+      # 每个 code 的 pair.json 副本必须与 Release 资产**同字节**(R-10.7):直接下载,
+      # 不重新序列化。
+      - name: Fetch the pair.json of the current release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -e
+          CODE=$(node -p "require('./index-out/index.json').current")
+          mkdir -p "index-out/$CODE"
+          gh release download "$CODE" --pattern pair.json --dir "index-out/$CODE" --clobber
+
+      - name: Push the index branch
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          set -e
+          REMOTE="https://x-access-token:${TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          # 分支只装索引(几十 KB),所以浅克隆只取它;分支还不存在时就是首次索引。
+          if ! git clone -q --depth 1 --branch index "$REMOTE" index-repo 2>/dev/null; then
+            echo "[index] branch 'index' does not exist yet — creating it"
+            git init -q -b index index-repo
+          fi
+          cp index-out/index.json index-repo/index.json
+          CODE=$(node -p "require('./index-out/index.json').current")
+          mkdir -p "index-repo/$CODE"
+          cp "index-out/$CODE/pair.json" "index-repo/$CODE/pair.json"
+          cd index-repo
+          git config user.name "theia-remote index"
+          git config user.email "index@users.noreply.github.com"
+          git add -A
+          if git diff --cached --quiet; then
+            echo "[index] nothing changed — the index already describes this release"
+            exit 0
+          fi
+          git commit -q -m "index: $(date -u +%F) · ${CODE}"
+          git push -q origin HEAD:index 2>/dev/null || git push -q "$REMOTE" HEAD:index
+          echo "[index] pushed $(git rev-parse --short HEAD) — current ${CODE}"
+
+      # 门:刚推上去的索引必须与**发布面**一致。索引落后 ⇒ 这里红,而不是等到有人
+      # 装错版本。
+      - name: Verify the index against the release face
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for i in 1 2 3 4 5; do
+            if node scripts/write-index.mjs --check index-out; then exit 0; fi
+            echo "[index] release face not visible yet (attempt $i) — retrying"
+            sleep 10
+          done
+          echo "[index] the pushed index does not match the release face"
+          exit 1

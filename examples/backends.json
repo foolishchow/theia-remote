@@ -1,0 +1,40 @@
+{
+  "//": "THE DEMO MANIFEST \u2014 this one file explains how the example plays. Read by examples/backend (which unpacks one install copy per machine and starts that machine's edge) and by the three shells (web routes by prefix, electron builds a server list, gpui builds a sidebar; each injects that machine's token). Edit this file to change the demo: add a machine, point one at a remote host, change a token. Each entry is one machine = one edge = one user session (protocol section 9); the backend behind it is that edge's private child and binds no TCP port. `name` is the canonical label and `prefix` is the legacy spelling used here; `workspace` is optional \u2014 omit it and the deployer seeds examples/backend/workspace-seed/ (copied once, only while the target workspace/ is empty); set it to point at a different seed.",
+  "machines": [
+    {
+      "prefix": "machine-a",
+      "host": "127.0.0.1",
+      "port": 3001,
+      "token": "demo-token-machine-a",
+      "uid": "0051fc14-e993-4610-8acd-7b74b68270ea"
+    },
+    {
+      "prefix": "machine-b",
+      "host": "127.0.0.1",
+      "port": 3002,
+      "token": "demo-token-machine-b",
+      "uid": "2fb59949-3e60-4f5b-97c4-c7d6af753d79"
+    },
+    {
+      "prefix": "machine-c",
+      "host": "127.0.0.1",
+      "port": 3003,
+      "token": "demo-token-machine-c",
+      "uid": "6cc6d1be-ff47-4e92-973b-e68742f75d93"
+    },
+    {
+      "prefix": "machine-d",
+      "host": "127.0.0.1",
+      "port": 3004,
+      "token": "demo-token-machine-d",
+      "uid": "1ab143ab-a967-4802-8238-d91c3b61b79e"
+    },
+    {
+      "prefix": "machine-e",
+      "host": "127.0.0.1",
+      "port": 3005,
+      "token": "demo-token-machine-e",
+      "uid": "abfe5013-6953-40dc-bf86-12f6a34ed75e"
+    }
+  ]
+}

@@ -1,0 +1,79 @@
+{
+  "name": "theia-remote-electron",
+  "version": "0.0.3",
+  "license": "MIT",
+  "private": true,
+  "description": "theia-remote desktop host — local frontend + remote backend (pure edge consumer: connects, never spawns); ships with one embedded pairing",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/foolishchow/theia-remote"
+  },
+  "main": "lib/main/main.js",
+  "scripts": {
+    "build": "tsc -p tsconfig.json && node scripts/copy-renderer.mjs",
+    "start": "electron .",
+    "copy-dist": "node scripts/copy-dist.mjs",
+    "seed": "node scripts/seed-fleet.mjs",
+    "package": "node scripts/package.mjs",
+    "package:mac": "node scripts/package.mjs mac",
+    "package:win": "node scripts/package.mjs win"
+  },
+  "devDependencies": {
+    "electron": "36.9.5",
+    "electron-builder": "^26.18.0"
+  },
+  "dependencies": {
+    "tar": "^7.4.3"
+  },
+  "productName": "RemoteCode",
+  "build": {
+    "appId": "dev.theia-remote.electron",
+    "productName": "RemoteCode",
+    "artifactName": "theia-remote-electron-${version}-${os}-${arch}.${ext}",
+    "directories": {
+      "output": "release"
+    },
+    "files": [
+      "lib/**/*",
+      "assets/**/*",
+      "package.json"
+    ],
+    "extraResources": [
+      {
+        "from": "dist",
+        "to": "dist"
+      }
+    ],
+    "mac": {
+      "category": "public.app-category.developer-tools",
+      "icon": "assets/icon-512.png",
+      "target": [
+        {
+          "target": "dmg",
+          "arch": [
+            "arm64",
+            "x64"
+          ]
+        }
+      ],
+      "identity": null
+    },
+    "win": {
+      "icon": "assets/icon-512.png",
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        }
+      ]
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "perMachine": false
+    }
+  },
+  "author": "theia-remote"
+}

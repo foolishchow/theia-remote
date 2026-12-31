@@ -1,0 +1,51 @@
+diff --git a/node_modules/@theia/core/lib/node/backend-application.d.ts b/node_modules/@theia/core/lib/node/backend-application.d.ts
+index cc29966..c4cdce6 100644
+--- a/node_modules/@theia/core/lib/node/backend-application.d.ts
++++ b/node_modules/@theia/core/lib/node/backend-application.d.ts
+@@ -101,6 +101,7 @@ export interface BackendApplicationContribution {
+ export declare class BackendApplicationCliContribution implements CliContribution {
+     port: number;
+     hostname: string | undefined;
++    socketPath: string | undefined;
+     dnsDefaultResultOrder: DnsResultOrder;
+     ssl: boolean | undefined;
+     cert: string | undefined;
+diff --git a/node_modules/@theia/core/lib/node/backend-application.js b/node_modules/@theia/core/lib/node/backend-application.js
+index c801022..3377961 100644
+--- a/node_modules/@theia/core/lib/node/backend-application.js
++++ b/node_modules/@theia/core/lib/node/backend-application.js
+@@ -76,10 +76,12 @@ let BackendApplicationCliContribution = class BackendApplicationCliContribution
+             choices: ['ipv4first', 'verbatim', 'nodeDefault'],
+             default: DEFAULT_DNS_DEFAULT_RESULT_ORDER
+         });
++        conf.option('socket-path', { description: 'The Unix domain socket (or Windows named pipe) the backend listens on — takes precedence over port/hostname. theia-remote patch: internal listener for a fronting proxy.', type: 'string' });
+     }
+     setArguments(args) {
+         this.port = args.port;
+         this.hostname = args.hostname;
++        this.socketPath = args.socketPath;
+         this.ssl = args.ssl;
+         this.cert = args.cert;
+         this.certkey = args.certkey;
+@@ -218,13 +220,19 @@ let BackendApplication = class BackendApplication {
+              * so we defer `process.exit` to let time for logging in the parent process */
+             setTimeout(process.exit, 0, 1);
+         });
+-        server.listen(port, hostname, () => {
++        const onListening = () => {
+             // address should be defined at this point
+             const address = server.address();
+             const url = typeof address === 'string' ? address : this.getHttpUrl(address, this.cliParams.ssl);
+             this.logger.info(`Theia app listening on ${url}.`);
+             deferred.resolve(server);
+-        });
++        };
++        if (this.cliParams.socketPath !== undefined) {
++            server.listen(this.cliParams.socketPath, onListening);
++        }
++        else {
++            server.listen(port, hostname, onListening);
++        }
+         /* Allow any number of websocket servers.  */
+         server.setMaxListeners(0);
+         for (const contribution of this.contributionsProvider.getContributions()) {

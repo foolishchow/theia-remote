@@ -1,0 +1,38 @@
+[package]
+name = "gpui-webview-host"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "GPUI+wry desktop relay host (route-2) — the third shell form: a Rust/GPUI pure relay serving the Theia frontend and relaying WS/HTTP to an external backend"
+
+# §6a-2 self-contained shell: this crate is copyable as a standalone host.
+# It NEVER spawns a backend — the backend is an independent process started
+# by examples/backend before this host (connect, never spawn).
+
+[dependencies]
+# GPUI + wry webview — all crates.io release versions (NO zed git rev needed;
+# the earlier "match the zed rev" fear was unfounded — gpui is published).
+# macOS = WKWebView; Windows = WebView2; Linux = WebKitGTK (X11/XWayland only).
+gpui-kit = { version = "0.13.0", features = ["gpui-fast"] }
+gpui-webview = { version = "0.13.0", features = ["gpui-fast"] }
+wry = "0.57.3"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# key_gate.rs swizzles GPUIView's keyDown: (tauri#10194 workaround). Version
+# pinned to the same major the tree already resolves (wry/gpui use objc2 0.6).
+objc2 = "0.6"
+# menu_bridge.rs pops real NSMenus for the artifact's native context-menu
+# renderer (packages/access native-context-menu-renderer.ts, wire 'ctxmenu').
+# 0.3.x is the family that pairs with objc2 0.6 (what wry uses); 0.2.x pairs
+# with objc2 0.5 and would not unify with wry's classes. NSResponder + NSView
+# features are required by the generated popUpMenuPositioningItem method.
+objc2-app-kit = { version = "0.3", features = ["NSMenu", "NSMenuItem", "NSResponder", "NSView", "NSEvent"] }
+objc2-foundation = { version = "0.3", features = ["NSString", "NSGeometry"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# relay server (fork-1 verified): axum for HTTP (B-1 static + B-5 asset
+# reverse-proxy), raw TCP byte-pipe for WS upgrade (T-2, subprotocol-safe).
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "fs", "io-util"] }
+axum = { version = "0.7", features = ["http1"] }
+reqwest = { version = "0.12", default-features = false }

@@ -1,0 +1,157 @@
+name: CI
+
+# 一致性探针 = 代码改动的绿线(AGENTS.md「代码改动绿线」):受影响探针全绿才可提交。
+# CI 入口 = make(编排)+ npm scripts(跨平台构建单元)。
+#
+# 三个 job:
+#   repo-checks — 不需要构建:公开快照的洁净度(scripts/make-snapshot.mjs --check)
+#                 + 发布流水线的形状(scripts/check-release-graph.mjs)。PR 里混进
+#                 一个内部标识符或改坏发布图,在这里就红,不必等一个 tag。
+#   probe-linux — linux 上 build + web 探针(36 gate)+ backend 探针(7 gate)。
+#   probe-gpui  — gpui 宿主(第三壳形态)在 Linux 上 build + 单测。补的洞:这个 crate
+#                 从 c539f01 加进来起就没在 Linux 上编译过(relay 依赖写在 macOS 的
+#                 target 块里、gpui_kit::WindowingModes 路径也是错的),而 README 一直
+#                 写着「on Linux, WebKitGTK」。没有这个 job,它只会再漂一次。
+#   probe-electron — electron 探针(76 gate,拓扑合规证据)在 Linux 上真跑。它需要
+#                 xvfb + gtk/nss/asound 依赖栈 + 完整产物(探针自己扮演部署者,从
+#                 packages/theia/dist 的安装 tar 起边缘)。
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  repo-checks:
+    name: public surface + release graph
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Use Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      # 只为一个纯 JS 依赖(yaml);--ignore-scripts 跳过 native 编译,秒级
+      - name: Install dependencies (scripts only)
+        run: npm ci --ignore-scripts
+
+      - name: Public snapshot is clean (no internal identifiers)
+        run: node scripts/make-snapshot.mjs --check
+
+      - name: Release pipeline shape
+        run: node scripts/check-release-graph.mjs
+
+      # 模型门(此前只在本地 `make check-repo` 里跑):契约面双向 + 退役名清单对账。
+      # 两条都是纯 JS、秒级,没有理由不进 CI —— 不进 CI 的门只会被本机记得。
+      - name: Contract surfaces (no bare names out, no uncovered names in)
+        run: node scripts/check-contract.mjs
+
+      - name: Retired-name inventory agrees with the tree
+        run: node scripts/check-inventory.mjs
+
+      # 重发门自检:同 code 重发必须能过。曾经它永远过不了 —— manifest.json 记着
+      # darwin/win32 tar 的 sha256,而那两个平台的 native 每次重建都漂,逐字节
+      # 比必挂;那次重发失败之前没有任何东西在没发布过的树上跑过它。
+      - name: Re-ship gate can actually pass (native drift is not a violation)
+        run: node scripts/check-compare-delivery.mjs
+
+  probe-linux:
+    name: build + probes (linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Use Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24 # root engines: >=24(Theia 1.78 的构建门槛)
+
+      - name: Install dependencies
+        run: make install
+
+      # plugins 已入 install 层(gitignored,每次 run 须下载)——探针纪律
+      # (AGENTS.md):packages/theia/plugins 须全量,缺失时 boot 时序变化 →
+      # UI 相探针 FAIL(非 product 回归)。放在 build 前。
+      - name: Build artifact pair + demos
+        run: make all
+
+      # 每一半自己清自己的输出(build-clean-step):上游删掉的入口留下的残骸必须消失,
+      # 而**不是这一半写的**文件(脚手架写的 index.html)必须活着。它要一棵铸过的树,
+      # 所以排在这里,不进 repo-checks 那个秒级 job。
+      - name: Each build half cleans what it wrote
+        run: node scripts/check-build-clean.mjs
+
+      # web 探针:puppeteer 自带 Chrome(npm ci 已下),探针自起 backend。
+      # 杀壳后孤儿 backend 复核由探针内部处理。
+      - name: Probe web demo (36 gate)
+        run: make test-web
+
+      - name: Probe backend contract (7 gate)
+        run: make test-backend
+
+      # 安装器是发布资产,所以它必须在这里被**跑**过,而不是被读过。
+      # dash 是 Debian 的 sh:`curl | sh` 落在它身上,语法门因此单列。
+      - name: Installer contract (41 gate)
+        run: |
+          dash -n install.sh
+          make check-install
+
+  # gpui 宿主(第三壳形态)的 Linux 面:能编译 + 单测过。这一条是补的洞 —— 这个
+  # crate 从 c539f01 加进来起就没在 Linux 上编译过,而 README 一直写着 Linux 支持。
+  # 只 build + test(不起边缘、不开窗口):跑起来那一层需要 make all 的产物 + 5 个
+  # 边缘进程,属于 probe-linux 那个 job 的面,不在这里重复。
+  probe-gpui:
+    name: build + tests (gpui host, linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Use Rust
+        run: rustup toolchain install stable --profile minimal
+
+      - name: System libraries (webkit2gtk-4.1 + xkbcommon-x11)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libxkbcommon-x11-dev \
+            libxcb1-dev libxcb-render0-dev libxcb-shm0-dev libxcb-xkb-dev libwayland-dev
+
+      - name: Build
+        run: cargo build --manifest-path examples/gpui-webview/Cargo.toml
+
+      - name: Unit tests (protocol §6a adjudication)
+        run: cargo test --manifest-path examples/gpui-webview/Cargo.toml
+
+  # electron 探针(拓扑合规证据):真壳 + 真边缘,§9 全形态约束在它的 as-run 上成立。
+  # 它自己扮演部署者(逐机解包 packages/theia/dist 的安装 tar、写 token、起边缘、
+  # 发布 manifest),所以需要 make all 的产物。Linux 上要 xvfb + gtk/nss/asound。
+  probe-electron:
+    name: electron probe (linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Use Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Install dependencies
+        run: make install
+
+      - name: Desktop libraries (xvfb + gtk/nss/asound)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xvfb libgtk-3-0 libnss3 libasound2t64
+
+      - name: Build artifact pair + demos
+        run: make all
+
+      - name: Probe electron demo (76 gate)
+        run: xvfb-run -a make test-electron
